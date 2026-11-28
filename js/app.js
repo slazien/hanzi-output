@@ -10,7 +10,7 @@ import { weakAreas, recallRate, weeklyScores, breakdown, forecast, calendar, wee
 import { THEMES, ALL_THEMES } from "../data/themes.js";
 
 // Shown at the bottom of Settings, to tell which release a device is running.
-const APP_VERSION = 26;
+const APP_VERSION = 27;
 
 const main = document.getElementById("main");
 
@@ -648,6 +648,18 @@ function naturalBlock(g) {
   ];
 }
 
+// Why the reference is worded differently from the learner's answer, and
+// which of the two a native speaker would more likely say.
+const REFERENCE_HEADING = { reference: "Why the reference sounds more natural", either: "How the reference differs", answer: "How the reference differs" };
+function referenceNote(g, answer, reference) {
+  if (!g.referencePreference || !g.referenceComparison || hanOnly(answer) === hanOnly(reference)) return null;
+  return h("div", { class: "ref-note" },
+    h("h3", {}, REFERENCE_HEADING[g.referencePreference]),
+    h("p", {}, g.referenceComparison),
+    g.referencePreference === "answer" && h("p", { class: "muted small" }, "Your wording is at least as natural here."),
+    g.referencePreference === "either" && h("p", { class: "muted small" }, "Both are equally natural."));
+}
+
 const issueList = (issues) => issues.map((i) =>
   h("div", { class: "issue" },
     h("div", {}, i.quote && h("span", { class: "quote", lang: "zh-Hans" }, i.quote), i.fix && h("span", { class: "fix", lang: "zh-Hans" }, i.fix)),
@@ -801,6 +813,7 @@ function feedbackView() {
 
     h("h3", {}, "Reference answer", item.hsk ? h("span", { class: "tag inline" }, item.hsk) : null),
     referenceBlock(item, cur),
+    !grade.skipped && referenceNote(grade, answer, item.chinese),
 
     canSpeak && h("p", { class: "muted small repeat-cue" }, "Listen, then say the sentence aloud without looking. Saying it helps it stick."),
 
@@ -970,6 +983,7 @@ function attemptRow(a) {
       a.answer && naturalBlock(a),
       h("h3", {}, "Reference answer", a.hsk ? h("span", { class: "tag inline" }, a.hsk) : null),
       referenceBlock(a, { selected: -1 }),
+      a.answer && referenceNote(a, a.answer, a.chinese),
       a.sentenceNote && [h("h3", {}, "About this sentence"), h("p", {}, a.sentenceNote)],
       a.strengths?.length ? [h("h3", {}, "What worked"), h("ul", { class: "points" }, a.strengths.map((t) => h("li", {}, t)))] : null,
       a.note && [h("h3", {}, "For next time"), h("p", {}, a.note)]));
