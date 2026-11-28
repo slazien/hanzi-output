@@ -438,6 +438,8 @@ const gradeFields = (grade) => ({
   naturalVersion: grade.naturalVersion,
   naturalnessNote: grade.naturalnessNote,
   naturalnessSure: grade.naturalnessSure,
+  referencePreference: grade.referencePreference,
+  referenceComparison: grade.referenceComparison,
 });
 
 // After a second opinion: replace the grade on the newest history entry and

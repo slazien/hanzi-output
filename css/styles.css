@@ -545,3 +545,5 @@ ul.points.recovered li { margin-bottom: 8px; }
 .spot + .row, .line-zh + .row { margin-top: 16px; }
 ul.points + .goal { margin-top: 14px; }
 ul.points.patterns li { margin-bottom: 12px; }
+.ref-note { margin-top: 14px; }
+.ref-note p { margin: 4px 0 0; }

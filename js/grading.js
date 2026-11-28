@@ -48,6 +48,8 @@ export const GRADE_SCHEMA = obj({
   natural_version: str,
   naturalness_note: str,
   naturalness_confidence: pick(["high", "low"]),
+  reference_preference: pick(["reference", "either", "answer", "not_compared"]),
+  reference_comparison: str,
   verdict: str,
   strengths: { type: "array", items: str },
   weak_points: { type: "array", items: str },
@@ -64,11 +66,13 @@ export const GRADE_SYSTEM = `You grade one learner's English-to-Chinese translat
 - "issues": each real mistake, at most three, most important first: "quote" (the wrong part of their answer, or "" if something is missing), "problem" (why it is wrong, in plain English), "fix" (the corrected Chinese) and "category", the one label that fits best:
   word_choice (a wrong word), measure_word, aspect (了 / 过 / 着), word_order, ba_bei (把 or 被 constructions), complement (result, direction, degree or potential complements), particle (的 / 地 / 得 / 吗 / 呢 / 吧), preposition (在 / 给 / 对 / 跟 / 从 and similar), negation (不 / 没 and adverb placement), connector (linking clauses: 因为, 但是, 如果 ...), missing_word, extra_word, character (a wrong or mistyped character), other.
   Empty when the answer is correct. Naturalness points never go here.
+- Judge meaning against the English sentence, not against the reference: an answer that conveys the English in other words, or with 了 or a time word in another valid position, has full meaning.
 - "meaning": full (everything conveyed), mostly (a small detail lost or changed), partly (an important part lost or changed), wrong (a different meaning, or no real attempt).
 - "accuracy": correct (no mistakes), minor_errors (small slips that leave the sentence understandable), major_errors (ungrammatical or confusing).
 
 2. NATURALNESS. Only if the answer is correct or nearly so: is this how a native speaker would normally say it?
 - "naturalness": natural; acceptable_marked (fine, but a native speaker would more often say it another way); unnatural (grammatical, yet a native speaker would not say it this way); not_applicable (the answer has major errors or the wrong meaning).
+- Judge naturalness from the answer alone, as if there were no reference. Being worded differently from the reference is never a reason for acceptable_marked or unnatural; that difference is described separately in step 3.
 - Flag naturalness ONLY when you can name the specific convention involved. If you cannot name one, or you are unsure, answer natural. A different but equally normal wording is natural.
 - "convention": de_kinship (的 is normally dropped with family and close relationships: 我妈妈, 我朋友, 我们学校), redundant_pronoun (repeating 我, or possessives English needs and Chinese drops: 我洗手, not 我洗我的手), shi_adjective (是 before an adjective: 他很高, not 他是很高), hen_adjective (a bare adjective predicate that sounds comparative or abrupt without 很), he_clauses (和 joining clauses or verbs where Chinese uses a comma, 也, 还 or 然后), yige_overuse (一个 where Chinese omits it: 她是老师), le_usage (了 after every verb, or missing where expected), bei_overuse (被 where an active sentence is normal), word_order (possible but unusual order, such as time or place after the verb phrase), measure_word_default (个 where a specific measure word is usual), literal_translation (word-for-word from an English phrase where Chinese has a set way to say it), register (written or formal words such as 因此, 以及, or 您 to a friend, in an everyday sentence), other, none.
 - "natural_version": the sentence a native speaker would most naturally say, keeping the learner's meaning and as much of their wording as possible. "" when naturalness is natural or not_applicable.
@@ -88,7 +92,11 @@ Examples of naturalness judgements (the learner's answer is grammatical in every
 - "I like this video." 我喜欢这个影片。 -> natural (regional vocabulary).
 - "My friend has a camera." 我的朋友有相机。 -> acceptable_marked, de_kinship, low confidence (我朋友 is more usual, but 我的朋友 is common).
 
-3. SUMMARY.
+3. COMPARISON WITH THE REFERENCE. Only if the answer is correct or nearly so and is worded differently from the reference translation (more than punctuation). Decide the ratings in steps 1 and 2 first and do not revise them here: a different wording is not a mistake and not a naturalness problem.
+- "reference_preference": reference (a native speaker would more readily say the reference in everyday speech: it is more idiomatic, more colloquial or fits the English better); either (both are equally normal, they just differ); answer (the learner's wording is the more usual one, or the reference is stiff, bookish or adds something the English does not say); not_compared (the answer matches the reference, or has major errors or the wrong meaning).
+- "reference_comparison": two or three sentences in plain English for the learner. Quote each word or structure the reference has that the answer lacks (and the other way round), and say exactly what it does: for example 的话 marking the end of an "if" clause in speech, 是 … 的 adding firmness, a subject placed before 要是, a dropped pronoun, a more colloquial or more formal word. Then say which of the two a native speaker would more likely say and why, or that both are equally good. Be honest: do not call the reference better unless it is, and do not invent a difference in meaning that is not there. "" when not_compared.
+
+4. SUMMARY.
 - "verdict": three to six words summarising the result.
 - "strengths": zero to two short points about what the learner got right, naming the words or structure.
 - "weak_points": up to three Chinese words or grammar patterns, in Chinese characters only (for example 相机 or 把), that the learner got wrong or clearly did not know. Empty when the answer was correct.
@@ -149,6 +157,8 @@ export function normaliseGrade(result) {
     naturalnessNote: flagged ? String(result.naturalness_note || "").trim() : "",
     convention: flagged ? result.convention : "none",
     naturalnessSure: flagged ? sure : true,
+    referencePreference: ["reference", "either", "answer"].includes(result.reference_preference) && String(result.reference_comparison || "").trim() ? result.reference_preference : "",
+    referenceComparison: String(result.reference_comparison || "").trim(),
     verdict: String(result.verdict || ""),
     corrected: String(result.corrected || ""),
     strengths: (result.strengths || []).map(String).filter(Boolean).slice(0, 2),
