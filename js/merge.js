@@ -45,6 +45,7 @@ export function mergeStates(local, remote) {
   out.reviews = [...reviews.values()];
 
   // Weak points: keep the most recent mention of each.
+  out.phrasings = unionBy(local.phrasings || [], remote.phrasings || [], (p) => p.text).sort((a, b) => b.at - a.at).slice(0, 20);
   out.disputes = unionBy(local.disputes || [], remote.disputes || [], (d) => d.t).sort((a, b) => b.t - a.t).slice(0, 100);
   const weak = new Map();
   for (const w of [...(local.weak || []), ...(remote.weak || [])]) {

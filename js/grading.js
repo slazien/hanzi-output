@@ -33,6 +33,17 @@ export const CONVENTIONS = {
   none: "No naturalness problem",
 };
 
+// The kinds of difference between a correct answer and the reference.
+export const DIFFERENCE_TYPES = {
+  word_order: "Word order",
+  particle: "Particle",
+  word_choice: "Word choice",
+  structure: "Structure",
+  emphasis: "Emphasis",
+  formality: "Formality",
+  omission: "Left out",
+};
+
 const str = { type: "string" };
 const pick = (values) => ({ type: "string", enum: values });
 const obj = (properties) => ({ type: "object", properties, required: Object.keys(properties), additionalProperties: false });
@@ -49,6 +60,7 @@ export const GRADE_SCHEMA = obj({
   naturalness_note: str,
   naturalness_confidence: pick(["high", "low"]),
   reference_preference: pick(["reference", "either", "answer", "not_compared"]),
+  reference_differences: { type: "array", items: obj({ in_reference: str, in_answer: str, type: pick(Object.keys(DIFFERENCE_TYPES)), what: str }) },
   reference_comparison: str,
   verdict: str,
   strengths: { type: "array", items: str },
@@ -94,7 +106,8 @@ Examples of naturalness judgements (the learner's answer is grammatical in every
 
 3. COMPARISON WITH THE REFERENCE. Only if the answer is correct or nearly so and is worded differently from the reference translation (more than punctuation). Decide the ratings in steps 1 and 2 first and do not revise them here: a different wording is not a mistake and not a naturalness problem.
 - "reference_preference": reference (a native speaker would more readily say the reference in everyday speech: it is more idiomatic, more colloquial or fits the English better); either (both are equally normal, they just differ); answer (the learner's wording is the more usual one, or the reference is stiff, bookish or adds something the English does not say); not_compared (the answer matches the reference, or has major errors or the wrong meaning).
-- "reference_comparison": two or three sentences in plain English for the learner. Quote each word or structure the reference has that the answer lacks (and the other way round), and say exactly what it does: for example 的话 marking the end of an "if" clause in speech, 是 … 的 adding firmness, a subject placed before 要是, a dropped pronoun, a more colloquial or more formal word. Then say which of the two a native speaker would more likely say and why, or that both are equally good. Be honest: do not call the reference better unless it is, and do not invent a difference in meaning that is not there. "" when not_compared.
+- "reference_differences": the differences that matter, at most four, the most instructive first. One item per difference: "in_reference" (the exact characters copied from the reference, or "" if the reference has nothing there), "in_answer" (the exact characters copied from the learner's answer, or "" if the answer has nothing there), "type" (word_order; particle such as 了, 的, 的话, 呢; word_choice; structure such as 是 … 的 or 把; emphasis; formality; omission for something one side leaves out, like a pronoun) and "what" (one short sentence saying what the reference's version does, for example "的话 marks the end of an 'if' clause in speech" or "是 … 的 makes the refusal firmer"). Keep each quoted piece short: the word or particle itself, not the whole clause. When a clause differs in more than one way, give one item per changed word (的话 on its own, not the whole 'if' clause). Do not invent a difference in meaning that is not there. Empty when not_compared.
+- "reference_comparison": one sentence saying which of the two a native speaker would more likely say and why, or that both are equally good. Be honest: do not call the reference better unless it is. "" when not_compared.
 
 4. SUMMARY.
 - "verdict": three to six words summarising the result.
@@ -159,6 +172,8 @@ export function normaliseGrade(result) {
     naturalnessSure: flagged ? sure : true,
     referencePreference: ["reference", "either", "answer"].includes(result.reference_preference) && String(result.reference_comparison || "").trim() ? result.reference_preference : "",
     referenceComparison: String(result.reference_comparison || "").trim(),
+    referenceDifferences: (result.reference_differences || []).filter((d) => d && d.what && (d.in_reference || d.in_answer))
+      .map((d) => ({ ref: String(d.in_reference || "").trim(), ans: String(d.in_answer || "").trim(), type: DIFFERENCE_TYPES[d.type] ? d.type : "word_choice", what: String(d.what).trim() })).slice(0, 4),
     verdict: String(result.verdict || ""),
     corrected: String(result.corrected || ""),
     strengths: (result.strengths || []).map(String).filter(Boolean).slice(0, 2),

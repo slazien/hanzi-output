@@ -1,16 +1,16 @@
 import { state, save, getApiKey, setApiKey, cleanApiKey, exportData, importData, resetAll } from "./store.js";
 import { parseHanly, buildKnown, isHan, hanChars, hskLevelOf, hskAllowed, isKnownWord, measure, measureWords } from "./known.js";
 import { MODELS, DEFAULT_MODEL, PROVIDERS, providerOf, gradeAnswer, followUp, testConnection, MODULE_VERSION } from "./claude.js";
-import { buildSession, dueReviews, scheduleReview, recordAttempt, setLastRating, addWeak, easeWeak, countFitting, hskLabel, PASS_SCORE, RATINGS, previewInterval, intervalText, suggestRating, logAttempt, reviewsLeftToday, recordDispute } from "./session.js";
+import { buildSession, dueReviews, scheduleReview, recordAttempt, setLastRating, addWeak, easeWeak, countFitting, hskLabel, PASS_SCORE, RATINGS, previewInterval, intervalText, suggestRating, logAttempt, reviewsLeftToday, recordDispute, addPhrasings, easePhrasings, livePhrasings } from "./session.js";
 import { GRAMMAR } from "../data/grammar.js";
-import { MEANING_LABEL, ACCURACY_LABEL, NATURALNESS_LABEL, patternNotes } from "./grading.js";
+import { MEANING_LABEL, ACCURACY_LABEL, NATURALNESS_LABEL, patternNotes, DIFFERENCE_TYPES } from "./grading.js";
 import { loadBank, bankReady, creditOf, fitting } from "./bank.js";
 import { accountsEnabled, emailSignIn, status as syncStatus, initSync, onSyncChange, signInWithGoogle, sendEmailCode, verifyEmailCode, signOut, syncNow, deleteSynced } from "./sync.js";
 import { weakAreas, recallRate, weeklyScores, breakdown, forecast, calendar, weekDays, sessionNotes, CATEGORY_LABELS as CATEGORIES } from "./insight.js";
 import { THEMES, ALL_THEMES } from "../data/themes.js";
 
 // Shown at the bottom of Settings, to tell which release a device is running.
-const APP_VERSION = 27;
+const APP_VERSION = 28;
 
 const main = document.getElementById("main");
 
@@ -258,7 +258,7 @@ function setupView() {
     : fit === 0 ? "No sentences in the bank fit these settings. Allow more new characters or words, or change the theme or grammar."
       : `${fit.toLocaleString()} ${fit === 1 ? "sentence fits" : "sentences fit"} these settings.`;
 
-  const weak = state.weak || [];
+  const weak = [...(state.weak || []), ...livePhrasings()];
   const summary = [
     `${newPctText(s.maxNewPct)} new characters`,
     `${newPctText(s.maxNewWordsPct)} new words`,
@@ -276,7 +276,7 @@ function setupView() {
     h("button", { class: "btn primary wide big", type: "button", id: "start", disabled: !getApiKey(provider()) || fit === 0, onclick: () => startSession() }, `Start · ${s.sessionLength} sentences`),
     h("p", { class: `small fit-line ${fit === 0 ? "warn" : "muted"}`, role: "status" }, fitText),
     weak.length ? h("p", { class: "muted small focus-line" }, "Coming back in new sentences: ", h("span", { class: "hanzi", lang: "zh-Hans" }, weak.slice(0, 8).map((w) => w.text).join(" ")), " ",
-      h("button", { class: "linkish", type: "button", onclick: () => { state.weak = []; save(); render(); } }, "Clear")) : null,
+      h("button", { class: "linkish", type: "button", onclick: () => { state.weak = []; state.phrasings = []; save(); render(); } }, "Clear")) : null,
     h("div", { class: "field" },
       h("label", { for: "theme" }, "Theme"),
       themeSelect),
@@ -494,6 +494,7 @@ function skipAnswer() {
 function finishItem(item, answer, grade) {
   recordAttempt(item, answer, grade);
   addWeak(grade.weak);
+  if (!grade.skipped) addPhrasings(grade, item.chinese, answer);
   // A hint means the sentence was not fully recalled, whatever the score.
   let suggested = suggestRating(grade);
   const order = RATINGS.map((r) => r.id);
@@ -648,16 +649,185 @@ function naturalBlock(g) {
   ];
 }
 
-// Why the reference is worded differently from the learner's answer, and
-// which of the two a native speaker would more likely say.
+// ---------- comparing a correct answer with the reference ----------
+
+// Lines two sentences up, character by character. Returns the pieces in
+// order: { a, b, same, ai, bi }, where a is from the answer, b from the
+// reference (either may be empty) and ai / bi are where they start.
+function alignChars(answer, reference, words = null) {
+  const x = hanChars(answer), y = hanChars(reference);
+  const n = x.length, m = y.length;
+  // Which reference word each character belongs to, so that a match is not
+  // split across a word (要是 stays together) when two line-ups tie.
+  const wordOf = [];
+  (words || []).forEach((w, k) => hanChars(w.text).forEach(() => wordOf.push(k)));
+  const sameWord = (j) => wordOf.length === m && j > 0 && wordOf[j] === wordOf[j - 1];
+  // A run of matches scores a little extra, most inside one reference word,
+  // and matches far from the same relative position score a little less.
+  const run = (j) => (sameWord(j) ? 1 : wordOf.length === m ? 0 : 0.5);
+  const hit = (i, j) => 1 - 0.3 * Math.abs(i / n - j / m);
+  // M: best score ending with x[i-1] matched to y[j-1]; G: ending in a gap.
+  const NEG = -1e9;
+  const M = Array.from({ length: n + 1 }, () => new Float64Array(m + 1).fill(NEG));
+  const G = Array.from({ length: n + 1 }, () => new Float64Array(m + 1).fill(NEG));
+  G[0].fill(0);
+  for (let i = 0; i <= n; i++) G[i][0] = 0;
+  for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++) {
+    if (x[i - 1] === y[j - 1]) M[i][j] = hit(i, j) + Math.max(M[i - 1][j - 1] + run(j - 1), G[i - 1][j - 1]);
+    G[i][j] = Math.max(M[i - 1][j], G[i - 1][j], M[i][j - 1], G[i][j - 1]);
+  }
+  const ops = [];
+  let i = n, j = m, inM = M[n][m] >= G[n][m];
+  while (i > 0 || j > 0) {
+    if (inM) {
+      ops.push([true, x[i - 1], y[j - 1], i - 1, j - 1]);
+      inM = M[i - 1][j - 1] + run(j - 1) >= G[i - 1][j - 1] && M[i - 1][j - 1] > NEG / 2;
+      i--; j--;
+    } else if (i > 0 && (j === 0 || Math.max(M[i - 1][j], G[i - 1][j]) >= Math.max(M[i][j - 1], G[i][j - 1]))) {
+      ops.push([false, x[i - 1], "", i - 1, j]);
+      inM = M[i - 1][j] >= G[i - 1][j] && M[i - 1][j] > NEG / 2;
+      i--;
+    } else {
+      ops.push([false, "", y[j - 1], i, j - 1]);
+      inM = M[i][j - 1] >= G[i][j - 1] && M[i][j - 1] > NEG / 2;
+      j--;
+    }
+  }
+  const segs = [];
+  for (const [same, a, b, ai, bi] of ops.reverse()) {
+    const last = segs[segs.length - 1];
+    if (last && last.same === same) { last.a += a; last.b += b; } else segs.push({ same, a, b, ai, bi });
+  }
+  return segs;
+}
+
+// Where a quoted piece sits in a sentence's characters: [start, end) or null.
+function pieceRange(sentence, piece) {
+  const needle = hanOnly(piece);
+  const k = needle ? hanOnly(sentence).indexOf(needle) : -1;
+  return k < 0 ? null : [k, k + needle.length];
+}
+
 const REFERENCE_HEADING = { reference: "Why the reference sounds more natural", either: "How the reference differs", answer: "How the reference differs" };
-function referenceNote(g, answer, reference) {
-  if (!g.referencePreference || !g.referenceComparison || hanOnly(answer) === hanOnly(reference)) return null;
-  return h("div", { class: "ref-note" },
+
+// Your answer above the reference with matching parts lined up, then one
+// card per difference. Tapping a card lights up its piece in both lines.
+// `cur` is the sentence being practised (null in History, where the drills
+// are not offered).
+function compareBlock(g, answer, item, cur) {
+  const reference = item.chinese;
+  if (!g.referencePreference || hanOnly(answer) === hanOnly(reference)) return null;
+  const segs = alignChars(answer, reference, item.words);
+  const diffs = g.referenceDifferences || [];
+  const overlaps = (r, start, len) => Boolean(r && len && start < r[1] && start + len > r[0]);
+  const cols = segs.map((s) => h("span", { class: `al-col${s.same ? "" : " diff"}` },
+    h("span", { class: "al-a" }, s.a || "·"), h("span", { class: "al-b" }, s.b || "·")));
+  let selected = -1;
+  const cards = diffs.map((d, k) => h("button", { class: "diff-card", type: "button", "aria-pressed": "false", onclick: () => { selected = selected === k ? -1 : k; paint(); } },
+    h("span", { class: "diff-type" }, DIFFERENCE_TYPES[d.type] || "Difference"),
+    h("span", { class: "diff-pair", lang: "zh-Hans" }, h("span", { class: "diff-a" }, d.ans || "—"), h("span", { class: "diff-arrow", "aria-hidden": "true" }, "→"), h("span", { class: "diff-b" }, d.ref || "—")),
+    h("span", { class: "diff-what" }, d.what)));
+  const paint = () => {
+    const d = diffs[selected];
+    const rr = d && pieceRange(reference, d.ref), ar = d && pieceRange(answer, d.ans);
+    segs.forEach((s, k) => cols[k].classList.toggle("hl", overlaps(rr, s.bi, s.b.length) || overlaps(ar, s.ai, s.a.length)));
+    cards.forEach((c, k) => c.setAttribute("aria-pressed", String(k === selected)));
+  };
+  const start = (kind) => { cur.drill = makeDrill(kind, g, answer, item); render(); window.scrollTo(0, 0); };
+  return h("div", { class: "compare" },
     h("h3", {}, REFERENCE_HEADING[g.referencePreference]),
-    h("p", {}, g.referenceComparison),
+    h("div", { class: "al", lang: "zh-Hans", role: "img", "aria-label": `Your answer: ${answer}. Reference: ${reference}.` },
+      h("span", { class: "al-col al-key" }, h("span", { class: "al-a" }, "You"), h("span", { class: "al-b" }, "Ref.")), cols),
+    cards.length ? h("div", { class: "diff-cards" }, cards) : null,
+    g.referenceComparison && h("p", {}, g.referenceComparison),
     g.referencePreference === "answer" && h("p", { class: "muted small" }, "Your wording is at least as natural here."),
-    g.referencePreference === "either" && h("p", { class: "muted small" }, "Both are equally natural."));
+    g.referencePreference === "either" && h("p", { class: "muted small" }, "Both are equally natural."),
+    cur && h("div", { class: "row drill-row" },
+      h("button", { class: "btn", type: "button", id: "drill-gap", onclick: () => start("gap") }, "Fill the gaps"),
+      h("button", { class: "btn", type: "button", id: "drill-build", onclick: () => start("build") }, "Rebuild the reference"),
+      h("span", { class: "muted small" }, "Two quick ways to make the reference's wording stick.")));
+}
+
+// ---------- drills on the reference's wording ----------
+
+const shuffled = (list) => {
+  const a = [...list];
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+  return a;
+};
+
+function makeDrill(kind, g, answer, item) {
+  const ref = hanOnly(item.chinese);
+  if (kind === "build") {
+    const tiles = (item.words || []).map((w) => hanOnly(w.text)).filter(Boolean);
+    const texts = tiles.length > 1 && tiles.join("") === ref ? tiles : [...ref];
+    let order = shuffled(texts.map((_, k) => k));
+    if (texts.length > 1 && order.every((v, k) => v === k)) order = [...order.slice(1), order[0]];
+    return { kind, ref, texts, order, placed: [], done: false };
+  }
+  // Blanks: the pieces the grader pointed at, or else whatever only the reference has.
+  // A change of word order has no missing piece to type, so it is left out.
+  let ranges = (g.referenceDifferences || []).filter((d) => d.type !== "word_order").map((d) => pieceRange(item.chinese, d.ref)).filter(Boolean);
+  if (!ranges.length) ranges = alignChars(answer, item.chinese, item.words).filter((s) => !s.same && s.b).map((s) => [s.bi, s.bi + s.b.length]);
+  ranges.sort((a, b) => a[0] - b[0]);
+  const blanks = [];
+  for (const r of ranges) { if (blanks.length < 3 && (!blanks.length || r[0] >= blanks[blanks.length - 1][1]) && r[1] - r[0] < ref.length) blanks.push(r); }
+  return { kind: "gap", ref, blanks, typed: blanks.map(() => ""), done: false };
+}
+
+function drillView(cur) {
+  const d = cur.drill;
+  const back = () => { cur.drill = null; render(); window.scrollTo(0, 0); };
+  const head = [progressBar(), h("h2", {}, d.kind === "gap" ? "Fill the gaps" : "Rebuild the reference"), h("p", { class: "prompt" }, cur.item.english)];
+  const answerLine = d.done ? h("p", { class: "line-zh sm", lang: "zh-Hans" }, cur.item.chinese) : null;
+
+  if (d.kind === "gap") {
+    if (!d.blanks.length) return h("section", { class: "card" }, head, h("p", { class: "muted" }, "There is no single piece to blank out in this sentence."), h("button", { class: "btn", type: "button", onclick: back }, "Back to feedback"));
+    const check = () => { d.done = true; render(); };
+    const parts = [];
+    let at = 0;
+    d.blanks.forEach(([from, to], k) => {
+      parts.push(d.ref.slice(at, from));
+      const want = d.ref.slice(from, to);
+      const right = hanOnly(d.typed[k]) === want;
+      parts.push(d.done
+        ? h("span", { class: `gap-result ${right ? "ok" : "no"}` }, want, !right && d.typed[k] ? h("span", { class: "gap-typed" }, d.typed[k]) : null)
+        : h("input", { class: "gap", type: "text", lang: "zh-Hans", size: String(Math.max(2, want.length * 2)), autocapitalize: "off", autocorrect: "off", spellcheck: "false", "aria-label": `Missing piece ${k + 1}`, value: d.typed[k],
+          oninput: (e) => { d.typed[k] = e.target.value; }, onkeydown: (e) => { if (isPlainEnter(e)) { e.preventDefault(); check(); } } }));
+      at = to;
+    });
+    parts.push(d.ref.slice(at));
+    const got = d.blanks.filter(([from, to], k) => hanOnly(d.typed[k]) === d.ref.slice(from, to)).length;
+    return h("section", { class: "card" }, head,
+      h("p", { class: "muted small" }, "Type the missing pieces of the reference."),
+      h("p", { class: "line-zh sm gap-line", lang: "zh-Hans" }, parts),
+      d.done && h("p", { role: "status" }, got === d.blanks.length ? "All correct." : `${got} of ${d.blanks.length} correct. The missing pieces are shown above.`),
+      h("div", { class: "row" },
+        h("button", { class: "btn", type: "button", onclick: back }, "Back to feedback"),
+        d.done ? h("button", { class: "btn", type: "button", onclick: () => { cur.drill = makeDrill("gap", cur.grade, cur.answer, cur.item); render(); } }, "Again")
+          : h("button", { class: "btn primary grow", type: "button", id: "drill-check", onclick: check }, "Check")));
+  }
+
+  // Rebuild: tap the pieces into order.
+  const full = d.placed.length === d.texts.length;
+  const built = d.placed.map((k) => d.texts[k]).join("");
+  const right = full && built === d.ref;
+  if (full) d.done = true;
+  const tile = (k, where) => h("button", { class: `tile${where === "line" && full ? (right ? " ok" : " no") : ""}`, type: "button", lang: "zh-Hans", onclick: () => {
+    if (where === "pool") d.placed.push(k); else d.placed.splice(d.placed.indexOf(k), 1);
+    d.done = false;
+    render();
+  } }, d.texts[k]);
+  return h("section", { class: "card" }, head,
+    h("p", { class: "muted small" }, "Tap the pieces in the order of the reference. Tap a placed piece to take it back."),
+    h("div", { class: "tiles line", "aria-label": "Your sentence" }, d.placed.length ? d.placed.map((k) => tile(k, "line")) : h("span", { class: "muted" }, "…")),
+    h("div", { class: "tiles pool", "aria-label": "Pieces" }, d.order.filter((k) => !d.placed.includes(k)).map((k) => tile(k, "pool"))),
+    full && h("p", { role: "status" }, right ? "Correct." : "Not the reference's order yet. Take pieces back and try again, or see it below."),
+    full && !right ? h("details", { class: "more" }, h("summary", {}, "Show the reference"), h("p", { class: "line-zh sm", lang: "zh-Hans" }, cur.item.chinese)) : null,
+    right ? answerLine : null,
+    h("div", { class: "row" },
+      h("button", { class: "btn", type: "button", onclick: back }, "Back to feedback"),
+      d.placed.length ? h("button", { class: "btn", type: "button", onclick: () => { d.placed = []; d.done = false; render(); } }, "Start over") : null));
 }
 
 const issueList = (issues) => issues.map((i) =>
@@ -759,6 +929,7 @@ function spotView(cur) {
 function feedbackView() {
   const cur = P.current;
   if (cur.retry) return retryView(cur);
+  if (cur.drill) return drillView(cur);
   if (cur.spot && !cur.spot.done) return spotView(cur);
   const { item, answer, grade } = cur;
   const changed = grade.corrected && hanOnly(grade.corrected) !== hanOnly(answer);
@@ -813,7 +984,7 @@ function feedbackView() {
 
     h("h3", {}, "Reference answer", item.hsk ? h("span", { class: "tag inline" }, item.hsk) : null),
     referenceBlock(item, cur),
-    !grade.skipped && referenceNote(grade, answer, item.chinese),
+    !grade.skipped && compareBlock(grade, answer, item, cur),
 
     canSpeak && h("p", { class: "muted small repeat-cue" }, "Listen, then say the sentence aloud without looking. Saying it helps it stick."),
 
@@ -884,7 +1055,7 @@ function applyRating(rating) {
   cur.rated = true;
   cur.result.rating = rating;
   setLastRating(rating);
-  if (rating === "recalled" || rating === "easy") easeWeak(cur.item.chinese, cur.grade.weak);
+  if (rating === "recalled" || rating === "easy") { easeWeak(cur.item.chinese, cur.grade.weak); if (!cur.item.tries) easePhrasings(cur.answer); }
   const record = cur.item.reviewId ? state.reviews.find((r) => r.id === cur.item.reviewId) : null;
   // Was this sentence missed the last time it came up? (For the session summary.)
   if (record && !cur.item.tries) cur.result.before = { missed: record.lr ? record.lr <= 2 : (record.lapses || 0) > 0 };
@@ -902,7 +1073,7 @@ function rate(rating) {
 // On the feedback screen, 1-4 rate the sentence and Return accepts the
 // suggested rating, unless the learner is typing somewhere.
 document.addEventListener("keydown", (e) => {
-  if (view !== "practice" || P.phase !== "feedback" || P.current?.retry || (P.current?.spot && !P.current.spot.done) || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (view !== "practice" || P.phase !== "feedback" || P.current?.retry || P.current?.drill || (P.current?.spot && !P.current.spot.done) || e.metaKey || e.ctrlKey || e.altKey) return;
   if (["INPUT", "TEXTAREA", "SELECT", "BUTTON", "SUMMARY"].includes(document.activeElement?.tagName)) return;
   const r = RATINGS[Number(e.key) - 1];
   if (r) rate(r.id);
@@ -983,7 +1154,7 @@ function attemptRow(a) {
       a.answer && naturalBlock(a),
       h("h3", {}, "Reference answer", a.hsk ? h("span", { class: "tag inline" }, a.hsk) : null),
       referenceBlock(a, { selected: -1 }),
-      a.answer && referenceNote(a, a.answer, a.chinese),
+      a.answer && compareBlock(a, a.answer, a, null),
       a.sentenceNote && [h("h3", {}, "About this sentence"), h("p", {}, a.sentenceNote)],
       a.strengths?.length ? [h("h3", {}, "What worked"), h("ul", { class: "points" }, a.strengths.map((t) => h("li", {}, t)))] : null,
       a.note && [h("h3", {}, "For next time"), h("p", {}, a.note)]));
