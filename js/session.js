@@ -128,7 +128,7 @@ export async function buildSession(onProgress = () => {}, focus = null) {
   } else {
     onProgress("Choosing sentences…");
     await loadBank();
-    const weak = (state.weak || []).map((w) => w.text);
+    const weak = [...(state.weak || []).map((w) => w.text), ...livePhrasings().map((p) => p.text)];
     const decorate = (item) => ({ ...item, id: uid(), grammar: s.grammar, hsk: sentenceHsk(item.chinese, s.hskScheme), patterns: patternsOf(item.chinese) });
     if (focus) {
       const filter = focusFilter(focus);
@@ -412,6 +412,34 @@ export function addWeak(texts) {
   save();
 }
 
+// Wordings the reference used and the learner did not (的话, 没空 ...). They
+// are preferred when sentences are chosen, so the same device turns up again
+// in a different sentence, and are dropped once the learner uses one in an
+// answer of their own, or after a month.
+const PHRASING_DAYS = 30;
+export function livePhrasings(now = Date.now()) {
+  return (state.phrasings || []).filter((p) => now - p.at < PHRASING_DAYS * DAY);
+}
+export function addPhrasings(grade, reference, answer) {
+  if (!grade.referencePreference || grade.referencePreference === "answer") return;
+  const list = livePhrasings();
+  for (const d of grade.referenceDifferences || []) {
+    const text = hanChars(d.ref).join("");
+    // Only a short piece that appears as such in the reference can be looked for later.
+    if (!text || text.length > 4 || d.type === "word_order" || !reference.includes(text) || answer.includes(text)) continue;
+    const found = list.find((p) => p.text === text);
+    if (found) Object.assign(found, { at: Date.now(), what: d.what });
+    else list.unshift({ text, what: d.what, at: Date.now() });
+  }
+  state.phrasings = list.sort((a, b) => b.at - a.at).slice(0, 20);
+  save();
+}
+export function easePhrasings(answer) {
+  const before = (state.phrasings || []).length;
+  state.phrasings = livePhrasings().filter((p) => !answer.includes(p.text));
+  if (state.phrasings.length !== before) save();
+}
+
 // A weak point is cleared once a sentence containing it is recalled.
 export function easeWeak(chinese, except = []) {
   state.weak = (state.weak || []).filter((w) => except.includes(w.text) || !chinese.includes(w.text));
@@ -440,6 +468,7 @@ const gradeFields = (grade) => ({
   naturalnessSure: grade.naturalnessSure,
   referencePreference: grade.referencePreference,
   referenceComparison: grade.referenceComparison,
+  referenceDifferences: grade.referenceDifferences,
 });
 
 // After a second opinion: replace the grade on the newest history entry and

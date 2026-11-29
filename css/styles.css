@@ -547,3 +547,37 @@ ul.points + .goal { margin-top: 14px; }
 ul.points.patterns li { margin-bottom: 12px; }
 .ref-note { margin-top: 14px; }
 .ref-note p { margin: 4px 0 0; }
+
+/* Answer above reference, matching parts lined up. */
+.compare { margin-top: 16px; }
+.al { display: flex; flex-wrap: wrap; gap: 6px 4px; margin: 8px 0 12px; font-size: 1.5rem; line-height: 1.25; }
+.al-col { display: inline-flex; flex-direction: column; align-items: center; padding: 3px 5px; border-radius: 8px; border: 2px solid transparent; }
+.al-col .al-a { color: var(--muted); }
+.al-col.diff { background: var(--warn-soft); }
+.al-col.diff .al-b { color: var(--warn); font-weight: 700; }
+.al-col.hl { border-color: var(--accent); }
+.al-key { font-size: 0.75rem; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); justify-content: space-between; align-self: stretch; padding-left: 0; }
+.al-key .al-a, .al-key .al-b { line-height: 1.9rem; }
+.diff-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; margin-bottom: 12px; }
+.diff-card { display: flex; flex-direction: column; gap: 4px; text-align: left; font: inherit; color: inherit; background: var(--soft); border: 2px solid transparent; border-radius: 12px; padding: 10px 12px; cursor: pointer; }
+.diff-card[aria-pressed="true"] { border-color: var(--accent); }
+.diff-type { font-size: 0.72rem; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); }
+.diff-pair { font-size: 1.25rem; display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
+.diff-a { color: var(--muted); }
+.diff-b { color: var(--warn); font-weight: 700; }
+.diff-arrow { color: var(--muted); font-size: 1rem; }
+.diff-what { font-size: 0.92rem; }
+.drill-row { margin-top: 12px; align-items: center; }
+
+/* Drills. */
+.gap-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+input.gap { font: inherit; width: auto; min-width: 3em; padding: 2px 8px; text-align: center; }
+.gap-result { padding: 0 6px; border-radius: 8px; font-weight: 700; }
+.gap-result.ok { background: var(--good-soft); color: var(--good); }
+.gap-result.no { background: var(--accent-soft); color: var(--bad); }
+.gap-typed { display: block; font-size: 0.8rem; font-weight: 400; text-decoration: line-through; color: var(--muted); text-align: center; }
+.tiles { display: flex; flex-wrap: wrap; gap: 8px; min-height: 56px; align-items: center; margin: 10px 0; }
+.tiles.line { padding: 8px; border: 1px dashed var(--line); border-radius: 12px; }
+.tile { font: inherit; font-size: 1.4rem; color: inherit; background: var(--soft); border: 2px solid transparent; border-radius: 10px; min-width: 48px; min-height: 48px; padding: 4px 12px; cursor: pointer; }
+.tile.ok { background: var(--good-soft); color: var(--good); }
+.tile.no { background: var(--accent-soft); }
