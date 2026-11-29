@@ -6,11 +6,11 @@ import { GRAMMAR } from "../data/grammar.js";
 import { MEANING_LABEL, ACCURACY_LABEL, NATURALNESS_LABEL, patternNotes, DIFFERENCE_TYPES, alignChars } from "./grading.js";
 import { loadBank, bankReady, creditOf, fitting } from "./bank.js";
 import { accountsEnabled, emailSignIn, status as syncStatus, initSync, onSyncChange, signInWithGoogle, sendEmailCode, verifyEmailCode, signOut, syncNow, deleteSynced } from "./sync.js";
-import { weakAreas, recallRate, weeklyScores, breakdown, forecast, calendar, weekDays, sessionNotes, CATEGORY_LABELS as CATEGORIES } from "./insight.js";
+import { weakAreas, recallRate, weeklyScores, breakdown, forecast, calendar, weekDays, sessionNotes, weeklyRecall, CATEGORY_LABELS as CATEGORIES } from "./insight.js";
 import { THEMES, ALL_THEMES } from "../data/themes.js";
 
 // Shown at the bottom of Settings, to tell which release a device is running.
-const APP_VERSION = 30;
+const APP_VERSION = 31;
 
 const main = document.getElementById("main");
 
@@ -31,6 +31,19 @@ function h(tag, attrs, ...children) {
     el.append(child.nodeType ? child : document.createTextNode(String(child)));
   }
   return el;
+}
+
+// Small line icons, drawn in the text colour.
+const ICONS = {
+  close: "M6 6l12 12M18 6L6 18",
+  back: "M15 6l-6 6 6 6",
+  down: "M6 9l6 6 6-6",
+  up: "M6 15l6-6 6 6",
+  speaker: "M11 5L6 9H3v6h3l5 4V5zM15.5 8.5a5 5 0 010 7",
+};
+function icon(name) {
+  return svg("svg", { class: "icon", viewBox: "0 0 24 24", width: "22", height: "22", fill: "none", stroke: "currentColor", "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" },
+    svg("path", { d: ICONS[name] }));
 }
 
 const scoreClass = (score) => (score >= PASS_SCORE ? "" : score >= 50 ? "mid" : "low");
@@ -75,7 +88,11 @@ function levelPicker(onPick) {
 
 // ---------- navigation ----------
 
+// Three places: today's practice, progress (with the sentence history) and
+// settings. During a session the navigation is hidden.
 let view = "practice";
+let progressTab = "overview"; // overview | sentences
+let settingsTab = "practice"; // practice | know | ai | account | data | about
 let known = buildKnown(state);
 
 // Practice state for the session in progress (kept in memory only).
@@ -89,17 +106,26 @@ function go(next) {
 
 document.querySelectorAll(".tab").forEach((tab) => tab.addEventListener("click", () => go(tab.dataset.view)));
 
+// Light or dark: the device's setting unless one is chosen in Settings.
+function applyTheme() {
+  const choice = state.settings.appearance;
+  if (choice === "light" || choice === "dark") document.documentElement.dataset.theme = choice;
+  else delete document.documentElement.dataset.theme;
+}
+
 function render() {
   known = buildKnown(state);
   if (typeof trackKnown === "function") trackKnown();
+  applyTheme();
   document.querySelectorAll(".tab").forEach((tab) => {
     if (tab.dataset.view === view) tab.setAttribute("aria-current", "page");
     else tab.removeAttribute("aria-current");
   });
-  const content = view === "history" ? historyView() : view === "progress" ? progressView() : view === "settings" ? settingsView() : practiceView();
-  // Short practice screens sit in the middle of the page on a tall display.
-  main.classList.toggle("centered", view === "practice" && ["loading", "answer", "grading"].includes(P.phase));
-  main.replaceChildren(...[content].flat());
+  const inSession = view === "practice" && (!state.onboarded || ["loading", "answer", "grading", "feedback"].includes(P.phase));
+  document.body.classList.toggle("in-session", inSession);
+  const content = view === "progress" ? progressView() : view === "settings" ? settingsView() : practiceView();
+  main.dataset.screen = view === "practice" ? (state.onboarded ? P.phase : "onboarding") : view;
+  main.replaceChildren(...[content].flat().filter(Boolean));
 }
 
 // ---------- practice ----------
@@ -107,7 +133,7 @@ function render() {
 function practiceView() {
   switch (P.phase) {
     case "loading":
-      return h("section", { class: "card" }, h("div", { class: "loading", role: "status" }, h("div", { class: "brush" }), h("div", {}, P.message || "Choosing sentences…")));
+      return h("section", { class: "stage" }, h("div", { class: "loading", role: "status" }, h("div", { class: "brush" }), h("div", {}, P.message || "Choosing sentences…")));
     case "answer":
     case "grading":
       return answerView();
@@ -116,103 +142,184 @@ function practiceView() {
     case "summary":
       return summaryView();
     default:
-      return state.onboarded ? setupView() : onboardingView();
+      return state.onboarded ? homeView() : onboardingView();
   }
 }
 
-// First-run setup: the same settings as the Settings screen, in one place.
+// ---------- first-run set-up ----------
+
+let obStep = 0;
+
+// Three short steps; everything here can be changed later in Settings.
 function onboardingView() {
   const s = state.settings;
-  const finish = () => { state.onboarded = true; flash = null; save(); render(); window.scrollTo(0, 0); };
+  const finish = () => { state.onboarded = true; obStep = 0; flash = null; save(); render(); window.scrollTo(0, 0); };
+  const step = (n) => { obStep = n; flash = null; render(); window.scrollTo(0, 0); };
 
-  const file = filePicker("ob-hanly", "Choose Hanly file", async (f) => {
-    try {
-      state.hanly = { importedAt: Date.now(), fileName: f.name, entries: parseHanly(await f.text()) };
-      save();
-      note("ob-hanly", "ok", `Imported. ${buildKnown(state).hanlyCount} characters count as known.`);
-    } catch (error) {
-      note("ob-hanly", "error", error.message);
-    }
-  });
-
-  const keyInput = h("input", { type: "password", id: "ob-key", autocomplete: "off", placeholder: keyHint(),
-    // Updated in place (no re-render, no layout shift) so a tap on another control right after typing is not lost.
-    onchange: (e) => {
-      const { key, bad } = cleanApiKey(e.target.value);
-      if (!key) return;
-      if (bad.length) { keyStatus.textContent = `Not saved: a key cannot contain ${bad.slice(0, 5).join(" ")}. Paste it again.`; return; }
-      setApiKey(key, provider());
-      keyStatus.textContent = "Key saved on this device.";
-    } });
-  const keyStatus = h("div", { class: "hint", role: "status" }, getApiKey(provider()) ? "Key saved on this device." : "No key saved yet.");
-
-  const pctLabel = h("span", {}, newPctText(s.maxNewPct));
-  const wordsLabel = h("span", {}, newPctText(s.maxNewWordsPct));
-  const levels = [1, 2, 3, 4, 5, 6];
-
-  return [
-    h("section", { class: "card" },
-      h("h1", {}, "Set up your practice"),
-      h("p", { class: "lede tight" }, "Four quick choices so sentences match what you already know. Everything here can be changed later in Settings.")),
-
-    h("section", { class: "card" },
-      h("h2", {}, "1. What do you already know?"),
-      h("p", { class: "muted small" }, "Sentences are built from the characters you know. Pick the level you have roughly finished, import your progress from the Hanly app, or both."),
+  let title, lede, body;
+  if (obStep === 0) {
+    const file = filePicker("ob-hanly", "Choose file", async (f) => {
+      try {
+        state.hanly = { importedAt: Date.now(), fileName: f.name, entries: parseHanly(await f.text()) };
+        save();
+        note("ob-hanly", "ok", `Imported. ${buildKnown(state).hanlyCount} characters count as known.`);
+      } catch (error) {
+        note("ob-hanly", "error", error.message);
+      }
+    });
+    title = "What do you already know?";
+    lede = "Sentences are chosen to use mostly characters you know. You can change this later.";
+    body = [
       h("div", { class: "field" },
-        h("div", { class: "label" }, "I already know the characters up to"),
+        h("div", { class: "eyebrow" }, "I have finished"),
         levelPicker(() => render()),
-        h("div", { class: "hint" }, state.settings.baseLevel ? `${known.fromLevel.toLocaleString()} characters from ${state.settings.hskScheme === "old" ? "HSK 2.0" : "HSK 3.0"} levels 1${state.settings.baseLevel > 1 ? `-${state.settings.baseLevel}` : ""} count as known.` : "Choose None if you are starting from scratch or only want to use a Hanly file.")),
+        h("div", { class: "hint" }, s.baseLevel ? `About ${known.fromLevel.toLocaleString()} characters count as known.` : "Choose None if you are starting out, or if you only want to use a Hanly file.")),
+      h("div", { class: "or" }, "or"),
+      h("div", { class: "panel ob-hanly" },
+        h("div", { class: "grow" },
+          h("div", { class: "panel-title" }, "Bring your progress from Hanly"),
+          h("div", { class: "muted small" }, "The learning progress export (.json). Uses the exact characters and words you have studied there.")),
+        file),
+      flashFor("ob-hanly"),
+      state.hanly && !flashFor("ob-hanly") ? h("div", { class: "notice ok" }, `${state.hanly.fileName} is imported. ${known.hanlyCount} characters count as known.`) : null,
+    ];
+  } else if (obStep === 1) {
+    const keyStatus = h("div", { class: "hint", role: "status" }, getApiKey(provider()) ? "Key saved on this device." : "No key saved yet.");
+    const keyInput = h("input", { type: "password", id: "ob-key", autocomplete: "off", placeholder: keyHint(),
+      // Updated in place (no re-render, no layout shift) so a tap on another control right after typing is not lost.
+      onchange: (e) => {
+        const { key, bad } = cleanApiKey(e.target.value);
+        if (!key) return;
+        if (bad.length) { keyStatus.textContent = `Not saved: a key cannot contain ${bad.slice(0, 5).join(" ")}. Paste it again.`; return; }
+        setApiKey(key, provider());
+        keyStatus.textContent = "Key saved on this device.";
+      } });
+    title = "Who grades your answers?";
+    lede = "An AI model grades each answer and explains it, using your own OpenAI or Anthropic key. The key stays in this browser and is sent only to that provider.";
+    body = [
+      h("div", { class: "field" }, h("label", { for: "ob-model" }, "Model"), modelPicker("ob-model", (e) => { s.model = e.target.value; save(); render(); })),
+      h("div", { class: "field" }, h("label", { for: "ob-key" }, `${providerName()} API key`), keyInput, keyStatus),
+    ];
+  } else {
+    title = "How much should be new?";
+    lede = "New characters and grammar come from the level you are studying and below.";
+    body = [
       h("div", { class: "field" },
-        h("div", { class: "label" }, "Hanly progress file (optional)"),
-        h("p", { class: "muted small" }, "The learning progress export (.json) from Hanly. The file stays on this device unless you sign in to sync."),
-        flashFor("ob-hanly"),
-        state.hanly && !flashFor("ob-hanly") ? h("div", { class: "notice ok" }, `${state.hanly.fileName} is imported. ${known.hanlyCount} characters count as known.`) : null,
-        file)),
+        h("div", { class: "eyebrow" }, "I am studying"),
+        h("div", { class: "segmented", role: "group" },
+          [1, 2, 3, 4, 5, 6].map((n) => h("button", { type: "button", "aria-pressed": String(s.hskCap === n), onclick: () => { s.hskCap = n; save(); render(); } }, `HSK ${n}`)))),
+      h("div", { class: "field" }, hardSlider()),
+    ];
+  }
 
-    h("section", { class: "card" },
-      h("h2", {}, "2. Choose a model and add your API key"),
-      h("p", { class: "muted small" }, "Sentences come from a stored bank. An AI model grades your answers and answers follow-up questions, using your own OpenAI or Anthropic key. The key is stored only in this browser and sent only to that provider."),
-      h("div", { class: "field" }, modelPicker("ob-model", (e) => { s.model = e.target.value; save(); render(); })),
-      h("label", { for: "ob-key" }, `${providerName()} API key`),
-      h("div", { class: "field" }, keyInput, keyStatus)),
+  return h("section", { class: "stage ob" },
+    h("div", { class: "ob-head" },
+      h("span", { class: "seal", "aria-hidden": "true" }, "句"),
+      h("span", { class: "brand-name grow" }, "Juzi"),
+      h("div", { class: "steps", role: "img", "aria-label": `Step ${obStep + 1} of 3` }, [0, 1, 2].map((n) => h("i", { class: n <= obStep ? "on" : "" })))),
+    h("h1", {}, title),
+    h("p", { class: "lede" }, lede),
+    body,
+    h("div", { class: "row ob-foot" },
+      obStep > 0 ? h("button", { class: "btn", type: "button", onclick: () => step(obStep - 1) }, "Back") : h("button", { class: "btn quiet", type: "button", onclick: finish }, "Skip set-up"),
+      h("span", { class: "grow" }),
+      obStep < 2 ? h("button", { class: "btn primary big", type: "button", id: "ob-next", onclick: () => step(obStep + 1) }, "Continue")
+        : h("button", { class: "btn primary big", type: "button", id: "ob-done", onclick: finish }, "Start practising")));
+}
 
-    h("section", { class: "card" },
-      h("h2", {}, "3. Which HSK level are you studying now?"),
-      h("p", { class: "muted small" }, "New characters and grammar in your sentences will come from this level and below."),
-      h("div", { class: "segmented", role: "group" },
-        levels.map((n) => h("button", { type: "button", "aria-pressed": String(s.hskCap === n), onclick: () => { s.hskCap = n; save(); render(); } }, `HSK ${n}`)))),
+// ---------- home ----------
 
-    h("section", { class: "card" },
-      h("h2", {}, "4. How much new material per sentence?"),
-      h("div", { class: "field" },
-        h("label", { for: "ob-maxnew" }, "New characters: ", pctLabel),
-        h("input", { type: "range", id: "ob-maxnew", min: "0", max: "100", step: "5", value: String(s.maxNewPct),
-          oninput: (e) => { pctLabel.textContent = newPctText(Number(e.target.value)); },
-          onchange: (e) => { s.maxNewPct = Number(e.target.value); save(); } }),
-        h("div", { class: "hint" }, "The largest share of a sentence's characters that may be ones you have not learned. At 0% sentences use only characters you know.")),
-      h("div", { class: "field" },
-        h("label", { for: "ob-maxnewwords" }, "New words: ", wordsLabel),
-        h("input", { type: "range", id: "ob-maxnewwords", min: "0", max: "100", step: "5", value: String(s.maxNewWordsPct),
-          oninput: (e) => { wordsLabel.textContent = newPctText(Number(e.target.value)); },
-          onchange: (e) => { s.maxNewWordsPct = Number(e.target.value); save(); } }),
-        h("div", { class: "hint" }, "The largest share of a sentence's words that may be new. A word is known if you studied it in Hanly or it is a single character you know."))),
+let adjustOpen = false; // whether the "This session" panel is showing
 
-    h("div", { class: "row between" },
-      h("button", { class: "btn quiet", type: "button", onclick: finish }, "Skip for now"),
-      h("button", { class: "btn primary", type: "button", onclick: finish }, "Start practising")),
+// One "how hard" control in place of two percentages. Each stop sets the
+// largest share of new characters and of new words a sentence may have.
+const HARD_STEPS = [
+  { label: "Only what I know", chars: 0, words: 0 },
+  { label: "A little new", chars: 20, words: 50 },
+  { label: "Quite a lot new", chars: 40, words: 75 },
+  { label: "Anything", chars: 100, words: 100 },
+];
+function hardSlider() {
+  const s = state.settings;
+  const exact = HARD_STEPS.findIndex((x) => x.chars === s.maxNewPct && x.words === s.maxNewWordsPct);
+  const nearest = HARD_STEPS.reduce((best, x, k) => (Math.abs(x.chars - s.maxNewPct) < Math.abs(HARD_STEPS[best].chars - s.maxNewPct) ? k : best), 0);
+  const label = h("span", { class: "muted" }, exact >= 0 ? HARD_STEPS[exact].label : "Custom");
+  const detail = h("div", { class: "hint" });
+  const describe = () => { detail.textContent = `${newPctText(s.maxNewPct)} new characters and ${newPctText(s.maxNewWordsPct)} new words per sentence${hskLabel() ? `, ${hskLabel()}` : ""}.`; };
+  describe();
+  return [
+    h("div", { class: "row between" }, h("label", { for: "hard" }, "How hard"), label),
+    h("input", { type: "range", id: "hard", min: "0", max: String(HARD_STEPS.length - 1), step: "1", value: String(exact >= 0 ? exact : nearest),
+      oninput: (e) => { label.textContent = HARD_STEPS[Number(e.target.value)].label; },
+      onchange: (e) => { const x = HARD_STEPS[Number(e.target.value)]; s.maxNewPct = x.chars; s.maxNewWordsPct = x.words; save(); render(); } }),
+    h("div", { class: "row between muted small" }, h("span", {}, HARD_STEPS[0].label), h("span", {}, HARD_STEPS[HARD_STEPS.length - 1].label)),
+    detail,
   ];
 }
 
-let adjustOpen = false; // whether "Adjust session" is expanded on the setup screen
+const newPctText = (pct) => (pct === 0 ? "no" : pct >= 100 ? "any" : `up to ${pct}%`);
 
-function setupView() {
+function fitInfo() {
+  const fit = countFitting();
+  const text = fit == null ? "Loading the sentence bank…"
+    : fit === 0 ? "No sentences in the bank fit these choices. Allow more new material, or change the theme or grammar."
+      : `${fit.toLocaleString()} ${fit === 1 ? "sentence fits" : "sentences fit"} these choices.`;
+  return { fit, text };
+}
+
+function homeView() {
   const s = state.settings;
   const due = dueReviews().length;
-  const set = (key, value) => {
-    s[key] = value;
-    save();
-    render();
-  };
+  const reviews = Math.min(Math.ceil(s.sessionLength * 0.5), due, reviewsLeftToday());
+  const { fit, text: fitText } = fitInfo();
+  const canStart = Boolean(getApiKey(provider())) && fit !== 0;
+  const plan = reviews
+    ? [`${s.sessionLength} sentences: `, h("b", {}, `${reviews} to review`), `, ${s.sessionLength - reviews} new.`]
+    : `${s.sessionLength} new sentences.`;
+  const choices = [s.theme || "Any theme", s.grammar || null, hskLabel() || "no HSK cap", `${newPctText(s.maxNewPct)} new characters`].filter(Boolean).join(" · ");
+
+  const areas = weakAreas(state.log || []).slice(0, 2);
+  const back = [...(state.weak || []), ...livePhrasings()];
+
+  const left = h("div", { class: "home-main" },
+    h("div", { class: "muted" }, new Date().toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" })),
+    h("h1", {}, "Today's practice"),
+    h("p", { class: "plan" }, plan),
+    !getApiKey(provider()) && h("div", { class: "notice" }, `Add your ${providerName()} API key so your answers can be graded. `, h("button", { class: "linkish", type: "button", onclick: () => { settingsTab = "ai"; go("settings"); } }, "Open Settings")),
+    !known.chars.size && h("div", { class: "notice" }, "The app does not know which characters you know yet. Choose your level or import a Hanly file. ", h("button", { class: "linkish", type: "button", onclick: () => { settingsTab = "know"; go("settings"); } }, "Open Settings")),
+    P.error && h("div", { class: "notice error", role: "alert" }, P.error),
+    h("button", { class: "btn primary wide huge", type: "button", id: "start", disabled: !canStart, onclick: () => startSession() }, "Start"),
+    h("div", { class: "row choices" },
+      h("span", { class: "muted small grow" }, choices),
+      h("button", { class: "linkish", type: "button", id: "adjust", onclick: () => { adjustOpen = true; render(); } }, "Adjust")),
+    h("p", { class: `small fit-line ${fit === 0 ? "warn" : "muted"}`, role: "status" }, fitText),
+    h("div", { class: "grow" }),
+    weekGoal(true));
+
+  const right = h("div", { class: "home-side" },
+    areas.length ? h("div", { class: "panel" },
+      h("div", { class: "eyebrow" }, "Worth a focused session"),
+      areas.map((a) => h("div", { class: "weak-row" },
+        h("div", { class: "grow" },
+          h("div", { class: `panel-title${a.kind === "word" || a.kind === "grammar" ? " hanzi" : ""}` }, a.label),
+          h("div", { class: "muted small" }, a.detail)),
+        h("button", { class: "btn", type: "button", disabled: !getApiKey(provider()), onclick: () => startSession(a) }, "Practise")))) : null,
+    back.length ? h("div", { class: "panel" },
+      h("div", { class: "eyebrow" }, "Coming back today"),
+      h("div", { class: "back-words hanzi focus-line", lang: "zh-Hans" }, back.slice(0, 8).map((w) => h("span", {}, w.text))),
+      h("div", { class: "row between" },
+        h("span", { class: "muted small" }, "Wordings and words you missed, in new sentences."),
+        h("button", { class: "linkish muted small", type: "button", onclick: () => { state.weak = []; state.phrasings = []; save(); render(); } }, "Clear"))) : null,
+    !areas.length && !back.length ? h("div", { class: "panel muted" }, "After a few sessions, areas worth extra practice and the words you missed will show here.") : null);
+
+  return [h("section", { class: "home" }, left, right), adjustOpen ? adjustPanel() : null];
+}
+
+// "This session": the choices behind the Start button.
+function adjustPanel() {
+  const s = state.settings;
+  const set = (key, value) => { s[key] = value; save(); render(); };
+  const close = () => { adjustOpen = false; render(); };
 
   const grammarOptions = [h("option", { value: "" }, "Any grammar")];
   for (let level = 1; level <= 6; level++) {
@@ -223,124 +330,53 @@ function setupView() {
   }
   const grammarSelect = h("select", { id: "grammar", onchange: (e) => set("grammar", e.target.value) }, grammarOptions);
   grammarSelect.value = s.grammar;
-  if (grammarSelect.value !== s.grammar) {
-    s.grammar = "";
-    grammarSelect.value = "";
-    save();
-  }
+  if (grammarSelect.value !== s.grammar) { s.grammar = ""; grammarSelect.value = ""; save(); }
 
   const themeSelect = h("select", { id: "theme", onchange: (e) => set("theme", e.target.value) },
-    h("option", { value: "" }, "Random mix of themes"),
+    h("option", { value: "" }, "Any theme"),
     THEMES.map((g) => h("optgroup", { label: g.group }, g.items.map((t) => h("option", { value: t }, t)))));
   themeSelect.value = ALL_THEMES.includes(s.theme) ? s.theme : "";
 
-  const pctLabel = h("span", {}, newPctText(s.maxNewPct));
-  const slider = h("input", {
-    type: "range", id: "maxnew", min: "0", max: "100", step: "5", value: String(s.maxNewPct),
-    oninput: (e) => { pctLabel.textContent = newPctText(Number(e.target.value)); },
-    onchange: (e) => set("maxNewPct", Number(e.target.value)),
-  });
-
-  const wordsLabel = h("span", {}, newPctText(s.maxNewWordsPct));
-  const wordsSlider = h("input", {
-    type: "range", id: "maxnewwords", min: "0", max: "100", step: "5", value: String(s.maxNewWordsPct),
-    oninput: (e) => { wordsLabel.textContent = newPctText(Number(e.target.value)); },
-    onchange: (e) => set("maxNewWordsPct", Number(e.target.value)),
-  });
-
-  const segmented = (key, options) =>
-    h("div", { class: "segmented", role: "group" },
-      options.map(([value, label]) => h("button", { type: "button", "aria-pressed": String(s[key] === value), onclick: () => set(key, value) }, label)));
-
-  // How many stored sentences fit the settings (shown once the bank has loaded).
-  const fit = countFitting();
-  const fitText = fit == null ? "Loading the sentence bank…"
-    : fit === 0 ? "No sentences in the bank fit these settings. Allow more new characters or words, or change the theme or grammar."
-      : `${fit.toLocaleString()} ${fit === 1 ? "sentence fits" : "sentences fit"} these settings.`;
-
-  const weak = [...(state.weak || []), ...livePhrasings()];
-  const summary = [
-    `${newPctText(s.maxNewPct)} new characters`,
-    `${newPctText(s.maxNewWordsPct)} new words`,
-    hskLabel() || "no HSK cap",
-    s.grammar || "any grammar",
-  ].join(" · ");
-
-  return h("section", { class: "card" },
-    h("h1", {}, "Sentence practice"),
-    h("p", { class: "lede" }, `${due} due for review · ${known.chars.size} characters known`),
-    weekGoal(true),
-    !getApiKey(provider()) && h("div", { class: "notice" }, `Add your ${providerName()} API key so your answers can be graded. `, h("button", { class: "linkish", type: "button", onclick: () => go("settings") }, "Open Settings")),
-    !known.chars.size && h("div", { class: "notice" }, "The app does not know which characters you know yet. Choose your level or import a Hanly file. ", h("button", { class: "linkish", type: "button", onclick: () => go("settings") }, "Open Settings")),
-    P.error && h("div", { class: "notice error", role: "alert" }, P.error),
-    h("button", { class: "btn primary wide big", type: "button", id: "start", disabled: !getApiKey(provider()) || fit === 0, onclick: () => startSession() }, `Start · ${s.sessionLength} sentences`),
-    h("p", { class: `small fit-line ${fit === 0 ? "warn" : "muted"}`, role: "status" }, fitText),
-    weak.length ? h("p", { class: "muted small focus-line" }, "Coming back in new sentences: ", h("span", { class: "hanzi", lang: "zh-Hans" }, weak.slice(0, 8).map((w) => w.text).join(" ")), " ",
-      h("button", { class: "linkish", type: "button", onclick: () => { state.weak = []; state.phrasings = []; save(); render(); } }, "Clear")) : null,
-    h("div", { class: "field" },
-      h("label", { for: "theme" }, "Theme"),
-      themeSelect),
-    weakList(),
-    h("details", { class: "adjust", open: adjustOpen, ontoggle: (e) => { adjustOpen = e.target.open; } },
-      h("summary", {}, h("span", { class: "adjust-title" }, "Adjust session"), h("span", { class: "muted small" }, summary)),
+  const { fit, text: fitText } = fitInfo();
+  return h("div", { class: "sheet-wrap" },
+    h("button", { class: "sheet-shade", type: "button", "aria-label": "Close", onclick: close }),
+    h("aside", { class: "sheet", "aria-label": "This session" },
+      h("div", { class: "row between" }, h("h2", {}, "This session"), h("button", { class: "btn quiet", type: "button", id: "adjust-close", onclick: close }, "Close")),
+      h("div", { class: "field" }, h("label", { for: "theme" }, "Theme"), themeSelect),
+      h("div", { class: "field" }, h("label", { for: "grammar" }, "Grammar pattern"), grammarSelect),
       h("div", { class: "field" },
-        h("div", { class: "label" }, "Number of sentences"),
-        segmented("sessionLength", [[5, "5"], [10, "10"], [15, "15"], [20, "20"]])),
-      h("div", { class: "field" },
-        h("label", { for: "maxnew" }, "New characters per sentence: ", pctLabel),
-        slider,
-        h("div", { class: "hint" }, "The largest share of a sentence's characters that may be ones you have not learned. At 0% sentences use only characters you know.")),
-      h("div", { class: "field" },
-        h("label", { for: "maxnewwords" }, "New words per sentence: ", wordsLabel),
-        wordsSlider,
-        h("div", { class: "hint" }, "The largest share of a sentence's words that may be new. A word is known if you studied it in Hanly, marked it here, or it is a single character you know.")),
-      h("div", { class: "field" },
-        h("div", { class: "label" }, `New characters and grammar up to (${s.hskScheme === "old" ? "HSK 2.0" : "HSK 3.0"})`),
-        segmented("hskCap", [[1, "1"], [2, "2"], [3, "3"], [4, "4"], [5, "5"], [6, "6"], [0, "None"]])),
-      h("div", { class: "field" },
-        h("label", { for: "grammar" }, "Grammar pattern"),
-        grammarSelect)));
+        h("div", { class: "label" }, "Sentences"),
+        h("div", { class: "segmented", role: "group" },
+          [5, 10, 15, 20].map((n) => h("button", { type: "button", "aria-pressed": String(s.sessionLength === n), onclick: () => set("sessionLength", n) }, String(n))))),
+      h("div", { class: "field" }, hardSlider(),
+        h("button", { class: "linkish muted small", type: "button", onclick: () => { adjustOpen = false; settingsTab = "practice"; go("settings"); } }, "Set each limit separately")),
+      h("p", { class: `small ${fit === 0 ? "warn" : "muted"}`, role: "status" }, fitText),
+      h("div", { class: "grow" }),
+      h("button", { class: "btn primary wide big", type: "button", disabled: !getApiKey(provider()) || fit === 0, onclick: () => { adjustOpen = false; startSession(); } }, "Start")));
 }
 
 // The weekly goal: a number of practice days, Monday to Sunday. Nothing is
 // lost when a week falls short; the dots just show the week so far.
 function weekGoal(editable = false) {
   const goal = state.settings.weeklyGoal;
-  const pickGoal = (n) => { state.settings.weeklyGoal = n; save(); render(); };
   if (!goal) {
-    return editable ? h("p", { class: "muted small goal-off" }, "Weekly goal: ",
-      [3, 4, 5, 7].map((n) => [h("button", { class: "linkish", type: "button", onclick: () => pickGoal(n) }, `${n} days`), " "]),
-      "a week. No penalty for missing it.") : null;
+    return editable ? h("p", { class: "muted small goal-off" },
+      h("button", { class: "linkish", type: "button", onclick: () => { settingsTab = "practice"; go("settings"); } }, "Set a weekly goal"),
+      " to see how your week is going.") : null;
   }
   const days = weekDays(state.log || []);
   const done = days.filter((d) => d.done).length;
   const left = days.filter((d) => !d.done && (d.today || d.future)).length;
-  const text = done >= goal ? `Goal reached: ${done} of ${goal} days this week.`
-    : done + left < goal ? `${done} of ${goal} days this week.`
-      : `${done} of ${goal} days this week; ${goal - done} to go.`;
+  const text = done >= goal ? `Goal reached: ${done} of ${goal} days.`
+    : done + left < goal ? `${done} of ${goal} days.`
+      : `${done} of ${goal} days; ${goal - done} to go.`;
   return h("div", { class: "goal" },
-    h("div", { class: "goal-days", role: "img", "aria-label": text },
-      days.map((d, i) => h("span", { class: `goal-day${d.done ? " done" : ""}${d.today ? " today" : ""}` }, "MTWTFSS"[i]))),
-    h("span", { class: "small" }, text),
-    editable && h("button", { class: "linkish muted small", type: "button", onclick: () => go("settings") }, "Change"));
+    h("div", { class: "eyebrow" }, "This week"),
+    h("div", { class: "row" },
+      h("div", { class: "goal-days", role: "img", "aria-label": text },
+        days.map((d, i) => h("span", { class: `goal-day${d.done ? " done" : ""}${d.today ? " today" : ""}` }, "MTWTFSS"[i]))),
+      h("span", { class: "small" }, text)));
 }
-
-// Weak areas found in recent practice, each with a button for a focused session.
-function weakList() {
-  const areas = weakAreas(state.log || []).slice(0, 5);
-  if (!areas.length) return null;
-  const kind = { theme: "Theme", grammar: "Grammar", category: "Mistake type", word: "Word" };
-  return h("div", { class: "weak" },
-    h("h3", {}, "Weak areas"),
-    areas.map((a) => h("div", { class: "weak-row" },
-      h("div", { class: "grow" },
-        h("div", {}, h("span", { class: "muted small" }, `${kind[a.kind]}: `), h("b", { class: a.kind === "word" || a.kind === "grammar" ? "hanzi" : "" }, a.label)),
-        h("div", { class: "muted small" }, a.detail)),
-      h("button", { class: "btn", type: "button", disabled: !getApiKey(provider()), onclick: () => startSession(a) }, "Practise this"))),
-    h("p", { class: "muted small" }, "A focused session gives about 60% of its sentences to the area and mixes in ordinary ones."));
-}
-
-const newPctText = (pct) => (pct === 0 ? "no" : pct >= 100 ? "any" : `up to ${pct}%`);
 
 async function startSession(focus = null) {
   P = { phase: "loading", message: "Choosing sentences…" };
@@ -368,31 +404,26 @@ function focusAnswer() {
   if (view === "practice" && P.phase === "answer") document.getElementById("answer")?.focus();
 }
 
-function progressBar() {
+// The bar shown during a session: a way out, how far along, and the count.
+function sessionBar() {
   const bar = h("i");
   bar.style.width = `${(P.index / P.items.length) * 100}%`;
   return h("div", { class: "progress" },
-    h("span", {}, `${P.index + 1} of ${P.items.length}`),
+    h("button", { class: "icon-btn", type: "button", id: "end", "aria-label": "End session", title: "End session", onclick: endSession }, icon("close")),
     h("div", { class: "bar" }, bar),
-    h("button", { class: "linkish", type: "button", onclick: endSession }, "End session"));
+    h("span", {}, `${P.index + 1} of ${P.items.length}`));
 }
 
-function itemTags(item) {
-  return h("div", { class: "tags" },
-    item.tries ? h("span", { class: "tag review" }, "Again") : item.reviewId && h("span", { class: "tag review" }, item.variantOf ? "Review, new wording" : "Review"),
-    item.focus && h("span", { class: "tag review" }, `Focus: ${item.focus}`),
-    item.back && h("span", { class: "tag review hanzi" }, `Coming back: ${item.back}`),
-    item.theme && h("span", { class: "tag" }, item.theme),
-    item.grammar && h("span", { class: "tag hanzi" }, item.grammar),
-    item.hsk && h("span", { class: "tag" }, item.hsk),
-    h("span", { class: "tag" }, newShareText(item)));
-}
-
-function newShareText(item) {
-  const c = Math.round(measure(item.chinese, known.chars, null).pct);
-  const w = item.words ? Math.round(measureWords(item.words, known).pct) : null;
-  if (!c && !w) return "Nothing new";
-  return w == null ? `${c}% new characters` : `${c}% new characters · ${w}% new words`;
+// What kind of sentence this is, in a few words.
+function itemLine(item) {
+  const parts = [
+    item.tries ? "Again" : item.reviewId ? (item.variantOf ? "Review, new wording" : "Review") : "New",
+    item.focus && `Focus: ${item.focus}`,
+    item.back && `Coming back: ${item.back}`,
+    item.theme,
+    item.grammar,
+  ].filter(Boolean);
+  return h("div", { class: "tags muted small" }, parts.join(" · "));
 }
 
 // Words in the sentence the learner has not studied, without repeats.
@@ -419,7 +450,7 @@ function answerView() {
     oninput: (e) => { P.draft = e.target.value; check.disabled = !P.draft.trim(); },
     onkeydown: (e) => { if (isPlainEnter(e)) { e.preventDefault(); submitAnswer(); } },
   });
-  const check = h("button", { class: "btn primary grow", type: "button", disabled: grading || !(P.draft || "").trim(), onclick: submitAnswer }, grading ? "Checking…" : "Check answer");
+  const check = h("button", { class: "btn primary grow big", type: "button", id: "check", disabled: grading || !(P.draft || "").trim(), onclick: submitAnswer }, grading ? "Checking…" : "Check");
 
   // New words are given, so the sentence stays something you can produce.
   const fresh = newWordsOf(item);
@@ -428,25 +459,29 @@ function answerView() {
     showNew
       ? [h("div", { class: "newwords-title" }, item.overLimit ? "This sentence goes past your limit, so its new words are given:" : "New words in this sentence:"),
         h("ul", {}, fresh.map((w) => h("li", {}, h("span", { class: "hanzi nw", lang: "zh-Hans" }, w.text), h("span", { class: "muted" }, ` ${w.pinyin}`), w.gloss ? ` — ${w.gloss}` : "")))]
-      : h("button", { class: "linkish", type: "button", onclick: () => { P.newShown = true; render(); focusAnswer(); } }, fresh.length === 1 ? "Show the 1 new word" : `Show the ${fresh.length} new words`)) : null;
+      : h("button", { class: "linkish muted", type: "button", onclick: () => { P.newShown = true; render(); focusAnswer(); } }, fresh.length === 1 ? "Show the 1 new word" : `Show the ${fresh.length} new words`)) : null;
 
   // Hints come in steps, the smallest help first; each stays on screen.
   const hints = hintsFor(item);
   const maxHint = hints.length;
-  const hintText = P.hintLevel ? hints.slice(0, P.hintLevel).map((x) => h("div", {}, x.node)) : null;
+  const hintBox = P.hintLevel ? h("div", { class: "panel hintline", role: "status" },
+    h("div", { class: "eyebrow" }, `Hint ${P.hintLevel} of ${maxHint}`),
+    hints.slice(0, P.hintLevel).map((x) => h("div", {}, x.node))) : null;
 
-  return h("section", { class: "card" },
-    progressBar(),
-    itemTags(item),
-    h("p", { class: "prompt" }, item.english),
-    newWords,
-    P.notice && P.index === 0 && h("div", { class: "notice" }, P.notice),
-    P.error && h("div", { class: "notice error", role: "alert" }, P.error),
-    h("div", { class: "field" }, input, hintText && h("div", { class: "hintline", role: "status" }, hintText)),
-    h("div", { class: "row" },
-      h("button", { class: "btn", type: "button", disabled: grading || P.hintLevel >= maxHint, onclick: () => { P.hintLevel += 1; render(); focusAnswer(); } }, P.hintLevel ? "Another hint" : "Hint"),
-      h("button", { class: "btn", type: "button", disabled: grading, onclick: skipAnswer }, "Show answer"),
-      check));
+  return h("section", { class: "stage" },
+    sessionBar(),
+    h("div", { class: "stage-body" },
+      itemLine(item),
+      h("p", { class: "prompt" }, item.english),
+      newWords,
+      P.notice && P.index === 0 && h("div", { class: "notice" }, P.notice),
+      P.error && h("div", { class: "notice error", role: "alert" }, P.error),
+      h("div", { class: "field" }, input),
+      hintBox,
+      h("div", { class: "row" },
+        h("button", { class: "btn big", type: "button", id: "hint", disabled: grading || P.hintLevel >= maxHint, onclick: () => { P.hintLevel += 1; render(); focusAnswer(); } }, P.hintLevel ? "Another hint" : "Hint"),
+        check),
+      h("button", { class: "linkish muted center", type: "button", id: "show", disabled: grading, onclick: skipAnswer }, "I don't know, show me")));
 }
 
 async function submitAnswer() {
@@ -631,26 +666,7 @@ function markWordKnown(word) {
   render();
 }
 
-// The three separate judgements behind the score.
-function ratingChips(g) {
-  if (!g.meaning) return null;
-  const tone = { full: "good", correct: "good", natural: "good", mostly: "mid", minor_errors: "mid", acceptable_marked: "mid", partly: "low", wrong: "low", major_errors: "low", unnatural: "mid" };
-  const chip = (value, label) => (label ? h("span", { class: `chip ${tone[value] || ""}` }, label) : null);
-  return h("div", { class: "chips" }, chip(g.meaning, MEANING_LABEL[g.meaning]), chip(g.accuracy, ACCURACY_LABEL[g.accuracy]), chip(g.naturalness, NATURALNESS_LABEL[g.naturalness]));
-}
-
-// "Correct, but a native speaker would say ...": shown apart from mistakes.
-function naturalBlock(g) {
-  if (!g.naturalVersion) return null;
-  return [
-    h("h3", {}, g.naturalnessSure ? "How a native speaker would say it" : "A native speaker might say"),
-    h("p", { class: "line-zh sm", lang: "zh-Hans" }, g.naturalVersion),
-    g.naturalnessNote && h("p", {}, g.naturalnessNote),
-    !g.naturalnessSure && h("p", { class: "muted small" }, "This is a matter of preference; your version is also used."),
-  ];
-}
-
-// ---------- comparing a correct answer with the reference ----------
+// ---------- comparing an answer with what it should have been ----------
 
 // Where a quoted piece sits in a sentence's characters: [start, end) or null.
 function pieceRange(sentence, piece) {
@@ -687,9 +703,12 @@ function startVerdict(cur) {
   });
 }
 
-function referenceHeading(g) {
-  if (g.referencePreference === "reference") return g.referenceStrength === "slight" ? "The reference is slightly more usual" : "Why the reference sounds more natural";
-  return "How the reference differs";
+// One sentence on which wording a native speaker would more likely use.
+function referenceHeadline(g) {
+  if (g.referenceOverride) return "You marked the reference as the better wording.";
+  if (g.referencePreference === "reference") return g.referenceStrength === "slight" ? "The reference is slightly more usual." : "The reference sounds more natural.";
+  if (g.referencePreference === "answer") return "Your wording is the more usual one.";
+  return "Both are natural.";
 }
 
 // The pieces of a difference on one side, with where each starts. Entries
@@ -700,101 +719,128 @@ function partsOf(side, sentence) {
   return r ? [[r[0], r[1], side]] : [];
 }
 
-// Your answer above the reference with matching parts lined up, then one
-// card per difference. Tapping a card lights up its pieces in both lines.
-// `cur` is the sentence being practised (null in History, where the drills
-// are not offered).
-function compareBlock(g, answer, item, cur) {
-  const reference = item.chinese;
-  if (!g.referencePreference || hanOnly(answer) === hanOnly(reference)) return null;
-  const segs = alignChars(answer, reference, item.words);
-  const diffs = (g.referenceDifferences || []).map((d) => ({ ...d, refParts: partsOf(d.ref, reference), ansParts: partsOf(d.ans, answer) }));
-  const overlaps = (parts, start, len) => Boolean(len) && parts.some((r) => start < r[1] && start + len > r[0]);
-  const cols = segs.map((s) => h("span", { class: `al-col${s.same ? "" : " diff"}` },
-    h("span", { class: "al-a" }, s.a || "·"), h("span", { class: "al-b" }, s.b || "·")));
-  let selected = -1;
-  const side = (parts) => (parts.length ? parts.map((r) => r[2]).join(" … ") : "—");
-  const cards = diffs.map((d, k) => h("button", { class: "diff-card", type: "button", "aria-pressed": "false", onclick: () => { selected = selected === k ? -1 : k; paint(); } },
-    h("span", { class: "diff-type" }, DIFFERENCE_TYPES[d.type] || "Difference"),
-    // The same word in a different place reads better as "moved" than as 我 → 我.
-    side(d.ansParts) === side(d.refParts)
-      ? h("span", { class: "diff-pair", lang: "zh-Hans" }, h("span", { class: "diff-b" }, side(d.refParts)), h("span", { class: "diff-arrow", lang: "en" }, "is in a different place"))
-      : h("span", { class: "diff-pair", lang: "zh-Hans" }, h("span", { class: "diff-a" }, side(d.ansParts)), h("span", { class: "diff-arrow", "aria-hidden": "true" }, "→"), h("span", { class: "diff-b" }, side(d.refParts))),
-    h("span", { class: "diff-what" }, d.what)));
-  const paint = () => {
-    const d = diffs[selected];
-    segs.forEach((s, k) => cols[k].classList.toggle("hl", Boolean(d) && (overlaps(d.refParts, s.bi, s.b.length) || overlaps(d.ansParts, s.ai, s.a.length))));
-    cards.forEach((c, k) => c.setAttribute("aria-pressed", String(k === selected)));
-  };
-  const start = (kind) => { cur.drill = makeDrill(kind, g, answer, item); render(); window.scrollTo(0, 0); };
-  // "The reference sounds better to me": the learner's ear overrules the model's.
-  const prefer = () => {
-    const was = g.referencePreference;
-    Object.assign(g, { referencePreference: "reference", referenceStrength: "clear", referenceOverride: true });
-    updateHistoryGrade(cur.historyId, g);
-    addPhrasings(g, item, answer);
-    state.disputes = state.disputes || [];
-    state.disputes.unshift({ t: Date.now(), kind: "wording", english: item.english, reference, answer, was, judge: g.referenceJudge || "" });
-    state.disputes.length = Math.min(state.disputes.length, 100);
-    save();
-    render();
-  };
-  const pending = cur?.verdict === "pending";
-  return h("div", { class: "compare" },
-    h("h3", {}, pending ? "How the reference differs" : referenceHeading(g)),
-    h("div", { class: "al", lang: "zh-Hans", role: "img", "aria-label": `Your answer: ${answer}. Reference: ${reference}.` },
-      h("span", { class: "al-col al-key" }, h("span", { class: "al-a" }, "You"), h("span", { class: "al-b" }, "Ref.")), cols),
-    cards.length ? h("div", { class: "diff-cards" }, cards) : null,
-    pending ? h("p", { class: "muted small", role: "status", id: "verdict-pending" }, "Checking which of the two sounds more natural…")
-      : [g.referenceComparison && h("p", { id: "verdict" }, g.referenceComparison),
-        g.referenceOverride ? h("p", { class: "muted small" }, "You marked the reference as the better wording.")
-          : [g.referencePreference === "answer" && h("p", { class: "muted small" }, "Your wording is the more usual one here."),
-            g.referencePreference === "either" && h("p", { class: "muted small" }, "Both are equally natural."),
-            g.referenceJudge && h("p", { class: "muted small" }, `Judged by ${g.referenceJudge}, shown the two sentences without being told which is yours.`)],
-        cur && g.referencePreference !== "reference" && h("p", {}, h("button", { class: "linkish muted small", type: "button", id: "prefer-ref", onclick: prefer }, "The reference sounds better to me"))],
-    cur && h("div", { class: "row drill-row" },
-      h("button", { class: "btn", type: "button", id: "drill-gap", onclick: () => start("gap") }, "Fill the gaps"),
-      h("button", { class: "btn", type: "button", id: "drill-build", onclick: () => start("build") }, "Rebuild the reference"),
-      h("span", { class: "muted small" }, "Two quick ways to make the reference's wording stick.")));
+// One word for how an answer went.
+function verdictOf(g, answered = true) {
+  if (g.skipped || !answered) return { word: "Answer shown", tone: "none" };
+  if (g.score >= PASS_SCORE && !(g.issues || []).length) return { word: "Correct", tone: "good" };
+  return g.score >= 50 ? { word: "Nearly", tone: "mid" } : { word: "Not yet", tone: "low" };
 }
 
-// A wrong answer, shown the same way: the answer above the corrected
-// sentence with the changed parts marked, and one card per mistake. Tapping a
-// card lights up what it is about.
-function fixBlock(g, answer, item, cur) {
-  const corrected = g.corrected;
-  const total = hanOnly(corrected).length;
-  const segs = alignChars(answer, corrected, hanOnly(corrected) === hanOnly(item.chinese) ? item.words : null);
-  const issues = (g.issues || []).map((i) => {
-    const a = i.quote ? pieceRange(answer, i.quote) : null;
-    let f = i.fix ? pieceRange(corrected, i.fix) : null;
-    if (f && f[1] - f[0] >= total) f = null; // a fix that is the whole sentence points at nothing in particular
-    return { ...i, ansParts: a ? [a] : [], fixParts: f ? [f] : [] };
-  });
+// The answer set against what it should have been. Returns the line-up to
+// show at the top and the cards that explain each piece:
+//   fix    the answer above the corrected sentence, one card per mistake
+//   ref    a correct answer above a differently worded reference, one card per difference
+//   other  differs from the reference, but nothing was compared
+//   same   matches the reference; shown  the answer was not attempted
+function comparison(g, answer, item) {
+  const reference = item.chinese;
+  const changed = Boolean(answer && g.corrected) && hanOnly(g.corrected) !== hanOnly(answer);
+  const differs = hanOnly(answer) !== hanOnly(reference);
+  const mode = !answer ? "shown" : changed ? "fix" : differs && g.referencePreference ? "ref" : differs ? "other" : "same";
+  const target = mode === "fix" ? g.corrected : reference;
+  const listen = canSpeak ? h("button", { class: "icon-btn round", type: "button", "aria-label": "Listen", title: "Listen", onclick: () => speak(target) }, icon("speaker")) : null;
+
+  if (mode === "shown" || mode === "same") {
+    return { mode, target, cards: [], lineup: h("div", { class: "al-plain" }, h("p", { class: "line-zh", lang: "zh-Hans" }, reference), listen) };
+  }
+  if (mode === "other") {
+    return { mode, target, cards: [], lineup: h("div", { class: "al-plain" },
+      h("div", { class: "two-lines", lang: "zh-Hans" },
+        h("div", {}, h("span", { class: "al-tag", lang: "en" }, "You"), h("span", { class: "muted" }, answer)),
+        h("div", {}, h("span", { class: "al-tag", lang: "en" }, "Ref."), h("span", {}, reference))), listen) };
+  }
+
+  const fix = mode === "fix";
+  const total = hanOnly(target).length;
+  const segs = alignChars(answer, target, hanOnly(target) === hanOnly(reference) ? item.words : null);
+  const data = fix
+    ? (g.issues || []).map((i) => {
+      const a = i.quote ? pieceRange(answer, i.quote) : null;
+      let f = i.fix ? pieceRange(target, i.fix) : null;
+      if (f && f[1] - f[0] >= total) f = null; // a fix that is the whole sentence points at nothing in particular
+      return { type: CATEGORIES[i.category] || "Mistake", a: i.quote || "", b: i.fix || "", what: i.problem, ansParts: a ? [a] : [], refParts: f ? [f] : [] };
+    })
+    : (g.referenceDifferences || []).map((d) => {
+      const ansParts = partsOf(d.ans, answer), refParts = partsOf(d.ref, reference);
+      const side = (parts) => parts.map((r) => r[2]).join(" … ");
+      return { type: DIFFERENCE_TYPES[d.type] || "Difference", a: side(ansParts), b: side(refParts), what: d.what, ansParts, refParts };
+    });
+
   const overlaps = (parts, start, len) => Boolean(len) && parts.some((r) => start < r[1] && start + len > r[0]);
   const cols = segs.map((s) => h("span", { class: `al-col${s.same ? "" : " diff"}` },
-    h("span", { class: `al-a${s.same || !s.a ? "" : " gone"}` }, s.a || "·"), h("span", { class: "al-b" }, s.b || "·")));
+    h("span", { class: `al-a${fix && !s.same && s.a ? " gone" : ""}` }, s.a || "·"), h("span", { class: "al-b" }, s.b || "·")));
   let selected = -1;
-  const cards = issues.map((i, k) => h("button", { class: "diff-card", type: "button", "aria-pressed": "false", onclick: () => { selected = selected === k ? -1 : k; paint(); } },
-    h("span", { class: "diff-type" }, CATEGORIES[i.category] || "Mistake"),
-    (i.quote || i.fix) && h("span", { class: "diff-pair", lang: "zh-Hans" }, i.quote ? h("span", { class: "diff-a gone" }, i.quote) : h("span", { class: "diff-arrow", lang: "en" }, "add"),
-      i.quote && i.fix ? h("span", { class: "diff-arrow", "aria-hidden": "true" }, "→") : null,
-      i.fix ? h("span", { class: "diff-b" }, i.fix) : h("span", { class: "diff-arrow", lang: "en" }, "remove")),
-    h("span", { class: "diff-what" }, i.problem)));
-  const paint = () => {
-    const i = issues[selected];
-    segs.forEach((s, k) => cols[k].classList.toggle("hl", Boolean(i) && (overlaps(i.fixParts, s.bi, s.b.length) || overlaps(i.ansParts, s.ai, s.a.length))));
-    cards.forEach((c, k) => c.setAttribute("aria-pressed", String(k === selected)));
+  const pair = (c) => {
+    if (fix) {
+      return [c.a ? h("span", { class: "diff-a gone" }, c.a) : h("span", { class: "diff-arrow", lang: "en" }, "add"),
+        c.a && c.b ? h("span", { class: "diff-arrow", "aria-hidden": "true" }, "→") : null,
+        c.b ? h("span", { class: "diff-b" }, c.b) : h("span", { class: "diff-arrow", lang: "en" }, "remove")];
+    }
+    // The same word in a different place reads better as "moved" than as 我 → 我.
+    if (c.a && c.a === c.b) return [h("span", { class: "diff-b" }, c.b), h("span", { class: "diff-arrow", lang: "en" }, "moved")];
+    return [c.a ? h("span", { class: "diff-a" }, c.a) : null, c.a ? h("span", { class: "diff-arrow", "aria-hidden": "true" }, "→") : null, h("span", { class: "diff-b" }, c.b || "—")];
   };
-  return h("div", { class: "compare fix" },
-    h("h3", {}, "What to fix"),
-    h("div", { class: "al", lang: "zh-Hans", role: "img", "aria-label": `Your answer: ${answer}. Corrected: ${corrected}.` },
-      h("span", { class: "al-col al-key" }, h("span", { class: "al-a" }, "You"), h("span", { class: "al-b" }, "Fix")), cols),
-    cards.length ? h("div", { class: "diff-cards" }, cards) : null,
-    // Nothing to type when the fix only removed something.
-    cur && segs.some((s) => !s.same && s.b) && h("div", { class: "row drill-row" },
-      h("button", { class: "btn", type: "button", id: "drill-fix", onclick: () => { cur.drill = makeDrill("gap", g, answer, item, corrected); render(); window.scrollTo(0, 0); } }, "Fill the gaps"),
-      h("span", { class: "muted small" }, "Type the corrected pieces yourself.")));
+  const cards = data.map((c, k) => h("button", { class: `diff-card${fix ? " fix" : ""}`, type: "button", "aria-pressed": "false", onclick: () => { selected = selected === k ? -1 : k; paint(); } },
+    h("span", { class: "diff-type" }, c.type),
+    (c.a || c.b) && h("span", { class: "diff-pair", lang: "zh-Hans" }, pair(c)),
+    h("span", { class: "diff-what" }, c.what)));
+  const paint = () => {
+    const c = data[selected];
+    segs.forEach((s, k) => cols[k].classList.toggle("hl", Boolean(c) && (overlaps(c.refParts, s.bi, s.b.length) || overlaps(c.ansParts, s.ai, s.a.length))));
+    cards.forEach((el, k) => el.setAttribute("aria-pressed", String(k === selected)));
+  };
+  const lineup = h("div", { class: `al-wrap${fix ? " fix" : ""}` },
+    h("div", { class: "al", lang: "zh-Hans", role: "img", "aria-label": `Your answer: ${answer}. ${fix ? "Corrected" : "Reference"}: ${target}.` },
+      h("span", { class: "al-col al-key" }, h("span", { class: "al-a" }, "You"), h("span", { class: "al-b" }, fix ? "Fix" : "Ref.")), cols),
+    listen);
+  return { mode, target, cards, lineup, segs };
+}
+
+// The one thing to take away, shown under the line-up.
+function takeaway(g, cmp, cur) {
+  if (cmp.mode === "fix") {
+    const first = (g.issues || [])[0];
+    return first ? h("p", { class: "takeaway" }, first.problem) : null;
+  }
+  if (cmp.mode === "ref") {
+    if (cur?.verdict === "pending") return h("p", { class: "takeaway muted", role: "status", id: "verdict-pending" }, "Checking which of the two sounds more natural…");
+    return h("p", { class: "takeaway", id: "verdict" }, h("b", {}, referenceHeadline(g)), g.referenceComparison && !g.referenceOverride ? ` ${g.referenceComparison}` : "");
+  }
+  if (g.naturalVersion) {
+    return h("p", { class: "takeaway" }, h("b", {}, g.naturalnessSure ? "A native speaker would say " : "A native speaker might say "),
+      h("span", { class: "hanzi", lang: "zh-Hans" }, g.naturalVersion), g.naturalnessNote ? ` ${g.naturalnessNote}` : "");
+  }
+  return null;
+}
+
+// What sits behind "Why": the cards, then anything else the grader said.
+function whyContent(g, cmp, cur) {
+  const natural = g.naturalVersion && cmp.mode !== "same" && cmp.mode !== "other";
+  return [
+    cmp.cards.length ? h("div", { class: "diff-cards" }, cmp.cards) : null,
+    cmp.cards.length ? h("p", { class: "muted small" }, "Tap a card to see its piece in the sentence above.") : null,
+    cmp.mode === "ref" && g.referenceJudge && !g.referenceOverride ? h("p", { class: "muted small" }, `Which wording is more natural was judged by ${g.referenceJudge}, without being told which sentence was yours.`) : null,
+    natural ? h("p", {}, h("b", {}, g.naturalnessSure ? "A native speaker would say " : "A native speaker might say "), h("span", { class: "hanzi", lang: "zh-Hans" }, g.naturalVersion), g.naturalnessNote ? ` ${g.naturalnessNote}` : "") : null,
+    g.strengths?.length ? [h("div", { class: "eyebrow" }, "What worked"), h("ul", { class: "points" }, g.strengths.map((t) => h("li", {}, t)))] : null,
+    g.note ? [h("div", { class: "eyebrow" }, "For next time"), h("p", {}, g.note)] : null,
+    cur?.regraded ? h("p", { class: "muted small", role: "status" }, cur.regraded) : null,
+  ];
+}
+const whyCount = (g, cmp) => (cmp.mode === "fix" ? `${cmp.cards.length} ${cmp.cards.length === 1 ? "thing" : "things"} to fix`
+  : cmp.cards.length ? `${cmp.cards.length} ${cmp.cards.length === 1 ? "difference" : "differences"}`
+    : g.strengths?.length || g.note ? "what worked, and a tip" : "");
+
+// What sits behind "Words": the reference with pinyin and meanings, and the
+// grammar it uses.
+function wordsContent(item, cur, cmp) {
+  const patterns = patternNotes(item.chinese, item.grammar, 3);
+  return [
+    cmp.mode === "fix" && hanOnly(cmp.target) !== hanOnly(item.chinese) ? h("div", { class: "eyebrow" }, "Reference answer") : null,
+    referenceBlock(item, cur),
+    patterns.length ? [h("div", { class: "eyebrow" }, "Grammar in this sentence"),
+      h("ul", { class: "points patterns" }, patterns.map((n) => h("li", {}, h("b", { class: "hanzi", lang: "zh-Hans" }, n.pattern), ` — ${n.name}`, h("div", { class: "muted" }, n.structure), h("div", {}, n.tip))))] : null,
+    (item.note || item.sentenceNote) ? [h("div", { class: "eyebrow" }, "About this sentence"), h("p", {}, item.note || item.sentenceNote)] : null,
+  ];
 }
 
 // ---------- drills on the reference's wording ----------
@@ -830,11 +876,11 @@ function makeDrill(kind, g, answer, item, target = "") {
 function drillView(cur) {
   const d = cur.drill;
   const back = () => { cur.drill = null; render(); window.scrollTo(0, 0); };
-  const head = [progressBar(), h("h2", {}, d.kind === "gap" ? "Fill the gaps" : "Rebuild the reference"), h("p", { class: "prompt" }, cur.item.english)];
+  const head = [drillBar(d.kind === "gap" ? "Practice · fill the gaps" : "Practice · rebuild it", cur), h("p", { class: "prompt" }, cur.item.english)];
   const answerLine = d.done ? h("p", { class: "line-zh sm", lang: "zh-Hans" }, d.sentence) : null;
 
   if (d.kind === "gap") {
-    if (!d.blanks.length) return h("section", { class: "card" }, head, h("p", { class: "muted" }, "There is no single piece to blank out in this sentence."), h("button", { class: "btn", type: "button", onclick: back }, "Back to feedback"));
+    if (!d.blanks.length) return h("section", { class: "stage drill" }, head, h("p", { class: "muted" }, "There is no single piece to blank out in this sentence."), h("button", { class: "btn", type: "button", onclick: back }, "Back to feedback"));
     const check = () => { d.done = true; render(); };
     const parts = [];
     let at = 0;
@@ -850,7 +896,7 @@ function drillView(cur) {
     });
     parts.push(d.ref.slice(at));
     const got = d.blanks.filter(([from, to], k) => hanOnly(d.typed[k]) === d.ref.slice(from, to)).length;
-    return h("section", { class: "card" }, head,
+    return h("section", { class: "stage drill" }, head,
       h("p", { class: "muted small" }, d.target ? "Type the pieces that were corrected." : "Type the missing pieces of the reference."),
       h("p", { class: "line-zh sm gap-line", lang: "zh-Hans" }, parts),
       d.done && h("p", { role: "status" }, got === d.blanks.length ? "All correct." : `${got} of ${d.blanks.length} correct. The missing pieces are shown above.`),
@@ -870,7 +916,7 @@ function drillView(cur) {
     d.done = false;
     render();
   } }, d.texts[k]);
-  return h("section", { class: "card" }, head,
+  return h("section", { class: "stage drill" }, head,
     h("p", { class: "muted small" }, "Tap the pieces in the order of the reference. Tap a placed piece to take it back."),
     h("div", { class: "tiles line", "aria-label": "Your sentence" }, d.placed.length ? d.placed.map((k) => tile(k, "line")) : h("span", { class: "muted" }, "…")),
     h("div", { class: "tiles pool", "aria-label": "Pieces" }, d.order.filter((k) => !d.placed.includes(k)).map((k) => tile(k, "pool"))),
@@ -887,8 +933,16 @@ const issueList = (issues) => issues.map((i) =>
     h("div", {}, i.quote && h("span", { class: "quote", lang: "zh-Hans" }, i.quote), i.fix && h("span", { class: "fix", lang: "zh-Hans" }, i.fix)),
     h("div", {}, i.problem)));
 
-// "Try again from memory": the answers are hidden, the learner retypes the
-// sentence, and it is compared on the device (no AI call).
+// A drill is a side trip from the feedback screen: this bar leads back.
+function drillBar(title, cur) {
+  return h("div", { class: "progress" },
+    h("button", { class: "linkish back", type: "button", id: "drill-back", onclick: () => { cur.drill = null; cur.retry = null; render(); window.scrollTo(0, 0); } }, icon("back"), "Back to feedback"),
+    h("span", { class: "grow" }),
+    h("span", {}, title));
+}
+
+// "Write it again": the answers are hidden, the learner retypes the sentence,
+// and it is compared on the device (no AI call).
 function retryView(cur) {
   const { item, grade } = cur;
   const r = cur.retry;
@@ -911,26 +965,28 @@ function retryView(cur) {
   });
   let result = null;
   if (r.checked) {
-    const [mine, theirs] = diffChars(r.text, r.target);
+    const [, theirs] = diffChars(r.text, r.target);
     result = r.match
       ? h("div", { class: "notice ok", role: "status" }, "That matches. Well recalled.")
-      : [h("div", { class: "notice", role: "status" }, "Not quite the same. The marked characters differ."),
-        h("h3", {}, "You wrote"), h("p", { class: "line-zh sm", lang: "zh-Hans" }, diffLine(mine, "del")),
-        h("h3", {}, "Correct sentence"), h("p", { class: "line-zh sm", lang: "zh-Hans" }, diffLine(theirs, "chg"))];
+      : h("div", { class: "panel", role: "status" },
+        h("div", { class: "panel-title warn" }, "Not quite the same"),
+        h("p", { class: "line-zh sm", lang: "zh-Hans" }, diffLine(theirs, "chg")),
+        h("div", { class: "muted small" }, "The marked characters differ from what you wrote. Checked on your device, without the AI."));
   }
-  return h("section", { class: "card" },
-    progressBar(),
-    h("div", { class: "tags" }, h("span", { class: "tag review" }, "From memory")),
-    h("p", { class: "prompt" }, item.english),
-    h("div", { class: "field" }, input),
-    result,
-    h("div", { class: "row" },
-      !r.checked && h("button", { class: "btn primary grow", type: "button", onclick: compare }, "Compare"),
-      r.checked && !r.match && h("button", { class: "btn", type: "button", onclick: () => { cur.retry = { text: "" }; render(); document.getElementById("retry")?.focus(); } }, "Try once more"),
-      h("button", { class: r.checked ? "btn primary grow" : "btn", type: "button", onclick: () => { cur.retry = null; render(); window.scrollTo(0, 0); } }, "Back to feedback")));
+  return h("section", { class: "stage" },
+    drillBar("Practice · write it again", cur),
+    h("div", { class: "stage-body" },
+      h("div", { class: "muted small" }, "The answers are hidden. Write the sentence from memory."),
+      h("p", { class: "prompt" }, item.english),
+      h("div", { class: "field" }, input),
+      result,
+      h("div", { class: "row" },
+        r.checked && !r.match && h("button", { class: "btn big", type: "button", onclick: () => { cur.retry = { text: "" }; render(); document.getElementById("retry")?.focus(); } }, "Try once more"),
+        !r.checked ? h("button", { class: "btn primary grow big", type: "button", id: "retry-check", onclick: compare }, "Compare")
+          : h("button", { class: "btn primary grow big", type: "button", onclick: () => { cur.retry = null; render(); window.scrollTo(0, 0); } }, "Done"))));
 }
 
-// "Spot the difference": before the explanation, the learner taps what the
+// "Find the change first": before the explanation, the learner taps what the
 // correction changed. Finding it yourself makes it more likely to be noticed.
 function spotFor(answer, grade) {
   if (!state.settings.spotFirst || grade.skipped || !grade.corrected || hanOnly(grade.corrected) === hanOnly(answer)) return null;
@@ -947,6 +1003,7 @@ function spotFor(answer, grade) {
 
 function spotView(cur) {
   const { spot } = cur;
+  const v = verdictOf(cur.grade);
   const finish = (skipped) => {
     spot.done = true;
     spot.skipped = skipped;
@@ -955,7 +1012,7 @@ function spotView(cur) {
     render();
     window.scrollTo(0, 0);
   };
-  const check = h("button", { class: "btn primary grow", type: "button", id: "spot-check", disabled: !spot.picked.size, onclick: () => finish(false) }, "Check");
+  const check = h("button", { class: "btn primary grow big", type: "button", id: "spot-check", disabled: !spot.picked.size, onclick: () => finish(false) }, "Check");
   const chars = spot.marks.map((c, i) => (isHan(c.ch)
     ? h("button", { class: "spot-ch", type: "button", "aria-pressed": String(spot.picked.has(i)), onclick: (e) => {
       if (spot.picked.has(i)) spot.picked.delete(i); else spot.picked.add(i);
@@ -963,19 +1020,42 @@ function spotView(cur) {
       check.disabled = !spot.picked.size;
     } }, c.ch)
     : h("span", {}, c.ch)));
-  return h("section", { class: "card" },
-    progressBar(),
-    h("h2", {}, "Before the explanation: what changed?"),
-    h("p", { class: "muted" }, cur.item.english),
-    spot.useFixed
-      ? [h("h3", {}, "Your answer"), h("p", { class: "line-zh sm", lang: "zh-Hans" }, cur.answer),
-        h("h3", {}, "Corrected — tap what is different"), h("p", { class: "line-zh sm spot", lang: "zh-Hans" }, chars)]
-      : [h("h3", {}, "Your answer — tap what had to go"), h("p", { class: "line-zh sm spot", lang: "zh-Hans" }, chars),
-        h("h3", {}, "Corrected"), h("p", { class: "line-zh sm", lang: "zh-Hans" }, cur.grade.corrected)],
-    h("div", { class: "row" },
-      h("button", { class: "btn", type: "button", onclick: () => finish(true) }, "Skip"),
-      check),
-    h("p", { class: "muted small" }, "You can turn this step off in Settings."));
+  return h("section", { class: "stage" },
+    sessionBar(),
+    h("div", { class: "stage-body" },
+      h("div", { class: `verdict-word ${v.tone}` }, v.word),
+      h("p", { class: "lede" }, spot.useFixed ? "Something was corrected. Tap what changed." : "Something had to go. Tap it."),
+      h("div", { class: "muted" }, cur.item.english),
+      spot.useFixed
+        ? [h("div", { class: "eyebrow" }, "You wrote"), h("p", { class: "line-zh sm muted", lang: "zh-Hans" }, cur.answer),
+          h("div", { class: "eyebrow" }, "Corrected"), h("p", { class: "line-zh sm spot", lang: "zh-Hans" }, chars)]
+        : [h("div", { class: "eyebrow" }, "You wrote"), h("p", { class: "line-zh sm spot", lang: "zh-Hans" }, chars),
+          h("div", { class: "eyebrow" }, "Corrected"), h("p", { class: "line-zh sm", lang: "zh-Hans" }, cur.grade.corrected)],
+      h("div", { class: "row" },
+        h("button", { class: "btn big", type: "button", id: "spot-skip", onclick: () => finish(true) }, "Just show me"),
+        check),
+      h("div", { class: "muted small center" }, "Optional step. Turn it off under Settings, Practice.")));
+}
+
+// ---------- feedback ----------
+
+// Redraws the feedback screen without losing a follow-up question being typed.
+function redrawFeedback(cur) {
+  const typed = document.getElementById("followup");
+  const focused = document.activeElement === typed;
+  if (typed?.value) cur.pending = typed.value;
+  render();
+  if (focused) document.getElementById("followup")?.focus();
+}
+
+// A section that opens on tap. Closed sections sit side by side.
+function fold(cur, key, title, sub, content) {
+  const open = cur.open[key];
+  return h("div", { class: `fold${open ? " open" : ""}` },
+    h("button", { class: "fold-head", type: "button", id: `fold-${key}`, "aria-expanded": String(open), onclick: () => { cur.open[key] = !open; redrawFeedback(cur); } },
+      h("span", { class: "fold-text" }, h("span", { class: "fold-title" }, title), sub ? h("span", { class: "muted small" }, sub) : null),
+      icon(open ? "up" : "down")),
+    open ? h("div", { class: "fold-body" }, content()) : null);
 }
 
 function feedbackView() {
@@ -984,11 +1064,12 @@ function feedbackView() {
   if (cur.drill) return drillView(cur);
   if (cur.spot && !cur.spot.done) return spotView(cur);
   const { item, answer, grade } = cur;
-  const changed = grade.corrected && hanOnly(grade.corrected) !== hanOnly(answer);
-  const [mine, fixed] = changed ? diffChars(answer, grade.corrected) : [null, null];
+  cur.open = cur.open || { why: false, words: Boolean(state.settings.wordsOpen), more: false };
+  const v = verdictOf(grade);
+  const cmp = comparison(grade, answer, item);
 
-  const threadBox = h("div", { class: "thread" }, cur.thread.map((m) => h("div", { class: `bubble ${m.role}` }, m.text)));
-  const question = h("input", { type: "text", id: "followup", placeholder: "Ask about this sentence…", "aria-label": "Follow-up question", enterkeyhint: "send", disabled: cur.asking,
+  // --- More: practise, ask, disagree
+  const question = h("input", { type: "text", id: "followup", placeholder: "Ask about this sentence…", "aria-label": "Question about this sentence", enterkeyhint: "send", disabled: cur.asking,
     onkeydown: (e) => { if (isPlainEnter(e)) ask(); } });
   const ask = async () => {
     const text = question.value.trim();
@@ -1013,64 +1094,62 @@ function feedbackView() {
   };
   if (cur.pending) { question.value = cur.pending; cur.pending = ""; }
 
-  // The patterns this sentence practises, with their rules.
-  const patterns = patternNotes(item.chinese, item.grammar, 3);
-  const more = grade.strengths.length || grade.note || item.note || patterns.length;
-
-  return h("section", { class: "card" },
-    progressBar(),
-    h("div", { class: "result-head" },
-      h("div", { class: `score ${grade.skipped ? "none" : scoreClass(grade.score)}`, "aria-label": grade.skipped ? "Answer shown" : `Score ${grade.score} out of 100` }, grade.skipped ? "–" : grade.score),
-      h("div", {}, h("div", { class: "verdict" }, grade.verdict), h("div", { class: "muted" }, item.english))),
-    !grade.skipped && ratingChips(grade),
-    cur.regraded && h("p", { class: "muted small", role: "status" }, cur.regraded),
-    cur.spot && !cur.spot.skipped && h("p", { class: "muted small", role: "status" },
-      `You found ${cur.spot.hit} of the ${cur.spot.targets} changed ${cur.spot.targets === 1 ? "character" : "characters"}`, cur.spot.extra ? `, and tapped ${cur.spot.extra} that did not change.` : "."),
-
-    changed ? fixBlock(grade, answer, item, cur) : grade.issues.length ? [h("h3", {}, "What to fix"), issueList(grade.issues)] : null,
-
-    !grade.skipped && !changed && [h("h3", {}, "Your answer"), h("p", { class: "line-zh sm", lang: "zh-Hans" }, answer)],
-
-    !grade.skipped && naturalBlock(grade),
-
-    h("h3", {}, "Reference answer", item.hsk ? h("span", { class: "tag inline" }, item.hsk) : null),
-    referenceBlock(item, cur),
-    !grade.skipped && compareBlock(grade, answer, item, cur),
-
-    canSpeak && h("p", { class: "muted small repeat-cue" }, "Listen, then say the sentence aloud without looking. Saying it helps it stick."),
-
-    h("div", { class: "row retry-row" },
-      h("button", { class: "btn", type: "button", onclick: () => { cur.retry = { text: "" }; render(); window.scrollTo(0, 0); document.getElementById("retry")?.focus(); } }, "Try again from memory"),
-      h("span", { class: "muted small" }, "Hides the answers so you can write the sentence once more.")),
-
-    more ? h("details", { class: "more" },
-      h("summary", {}, "More feedback"),
-      item.note && [h("h3", {}, "About this sentence"), h("p", {}, item.note)],
-      grade.strengths.length ? [h("h3", {}, "What worked"), h("ul", { class: "points" }, grade.strengths.map((t) => h("li", {}, t)))] : null,
-      grade.note && [h("h3", {}, "For next time"), h("p", {}, grade.note)],
-      patterns.length ? [h("h3", {}, "Grammar in this sentence"),
-        h("ul", { class: "points patterns" }, patterns.map((n) => h("li", {}, h("b", { class: "hanzi", lang: "zh-Hans" }, n.pattern), ` — ${n.name}`, h("div", { class: "muted" }, n.structure), h("div", {}, n.tip))))] : null) : null,
-
-    !grade.skipped && h("p", { class: "dispute" },
-      cur.disputed
-        ? h("span", { class: "muted small" }, "This answer has had a second opinion.")
-        : h("button", { class: "linkish muted small", type: "button", id: "dispute", disabled: cur.regrading, onclick: disputeGrade }, cur.regrading ? "Grading again…" : "I disagree with this grade")),
-
-    h("h3", {}, "Ask a follow-up"),
-    threadBox,
+  const drill = (kind, target = "") => { cur.drill = makeDrill(kind, grade, answer, item, target); render(); window.scrollTo(0, 0); };
+  const canGap = cmp.segs && cmp.segs.some((s) => !s.same && s.b);
+  // "The reference sounds better to me": the learner's ear overrules the model's.
+  const prefer = () => {
+    const was = grade.referencePreference;
+    Object.assign(grade, { referencePreference: "reference", referenceStrength: "clear", referenceOverride: true });
+    updateHistoryGrade(cur.historyId, grade);
+    addPhrasings(grade, item, answer);
+    state.disputes = state.disputes || [];
+    state.disputes.unshift({ t: Date.now(), kind: "wording", english: item.english, reference: item.chinese, answer, was, judge: grade.referenceJudge || "" });
+    state.disputes.length = Math.min(state.disputes.length, 100);
+    save();
+    redrawFeedback(cur);
+  };
+  const moreContent = () => [
+    h("div", { class: "eyebrow" }, "Practise this sentence"),
+    h("div", { class: "drills" },
+      canGap ? h("button", { class: "btn", type: "button", id: "drill-gap", onclick: () => drill("gap", cmp.mode === "fix" ? cmp.target : "") }, "Fill the gaps") : null,
+      h("button", { class: "btn", type: "button", id: "drill-build", onclick: () => drill("build") }, "Rebuild it"),
+      h("button", { class: "btn", type: "button", id: "drill-write", onclick: () => { cur.retry = { text: "" }; render(); window.scrollTo(0, 0); document.getElementById("retry")?.focus(); } }, "Write it again")),
+    h("label", { class: "eyebrow", for: "followup" }, "Ask about this sentence"),
+    cur.thread.length ? h("div", { class: "thread" }, cur.thread.map((m) => h("div", { class: `bubble ${m.role}` }, m.text))) : null,
     cur.asking && h("p", { class: "muted small", role: "status" }, "Thinking…"),
     cur.askError && h("div", { class: "notice error", role: "alert" }, cur.askError),
-    h("div", { class: "row" }, h("div", { class: "grow" }, question), h("button", { class: "btn", type: "button", disabled: cur.asking, onclick: ask }, "Ask")),
+    h("div", { class: "row" }, h("div", { class: "grow" }, question), h("button", { class: "btn", type: "button", id: "ask", disabled: cur.asking, onclick: ask }, "Ask")),
+    !grade.skipped ? h("div", { class: "row links" },
+      cur.disputed ? h("span", { class: "muted small" }, "This answer has had a second opinion.")
+        : h("button", { class: "linkish muted small", type: "button", id: "dispute", disabled: cur.regrading, onclick: disputeGrade }, cur.regrading ? "Grading again…" : "I disagree with this grade"),
+      cmp.mode === "ref" && cur.verdict !== "pending" && grade.referencePreference !== "reference"
+        ? h("button", { class: "linkish muted small", type: "button", id: "prefer-ref", onclick: prefer }, "The reference sounds better to me") : null) : null,
+  ];
 
+  const why = whyCount(grade, cmp);
+  return h("section", { class: "stage" },
+    sessionBar(),
+    h("div", { class: "stage-body feedback" },
+      h("div", { class: "result-head" },
+        h("div", { class: `verdict-word ${v.tone}`, id: "verdict-word" }, v.word),
+        h("div", { class: "muted" }, item.english)),
+      cur.spot && !cur.spot.skipped && h("p", { class: "muted small", role: "status" },
+        `You found ${cur.spot.hit} of the ${cur.spot.targets} changed ${cur.spot.targets === 1 ? "character" : "characters"}`, cur.spot.extra ? `, and tapped ${cur.spot.extra} that did not change.` : "."),
+      cmp.lineup,
+      takeaway(grade, cmp, cur),
+      !why && cur.regraded ? h("p", { class: "muted small", role: "status" }, cur.regraded) : null,
+      h("div", { class: "folds" },
+        why ? fold(cur, "why", "Why", why, () => whyContent(grade, cmp, cur)) : null,
+        fold(cur, "words", "Words", "pinyin and meanings", () => wordsContent(item, cur, cmp)),
+        fold(cur, "more", "More", grade.skipped ? "practise, ask" : "practise, ask, disagree", moreContent))),
     h("div", { class: "rate-box" },
-      h("div", { class: "row between" },
-        h("h3", {}, "How did that feel?"),
-        h("span", { class: "tag" }, `AI suggests: ${RATINGS.find((r) => r.id === cur.suggested).label}`)),
-      h("div", { class: "rates" }, RATINGS.map((r, i) =>
-        h("button", { class: `rate ${r.id}${r.id === cur.suggested ? " suggested" : ""}`, type: "button", "data-r": r.id, onclick: () => rate(r.id) },
-          h("span", { class: "rate-label" }, `${i + 1}. ${r.label}`),
-          h("span", { class: "rate-when" }, intervalText(previewInterval(item, r.id)))))),
-      h("p", { class: "muted small" }, "Your rating decides when this sentence comes back, and moves on. Forgot and Hard also bring it back at the end of this session. Return accepts the suggestion.")));
+      h("div", { class: "row between muted small" },
+        h("b", {}, "How well did you know it?"),
+        h("span", { id: "suggested" }, `Suggested: ${RATINGS.find((r) => r.id === cur.suggested).label}`)),
+      h("div", { class: "rates" }, RATINGS.map((r) =>
+        h("button", { class: `rate ${r.id}${r.id === cur.suggested ? " suggested" : ""}`, type: "button", "data-r": r.id, title: "Decides when this sentence comes back, and moves on", onclick: () => rate(r.id) },
+          h("span", { class: "rate-label" }, r.label),
+          h("span", { class: "rate-when" }, intervalText(previewInterval(item, r.id))))))));
 }
 
 // "I disagree with this grade": the answer is graded once more from scratch,
@@ -1091,7 +1170,9 @@ async function disputeGrade() {
     cur.suggested = suggestRating(after);
     cur.disputed = true;
     startVerdict(cur);
-    cur.regraded = after.score === before.score ? `Graded again: the result is the same (${after.score}).` : `Graded again: ${before.score} became ${after.score}.`;
+    const was = verdictOf(before).word, now = verdictOf(after).word;
+    cur.regraded = was === now ? `Graded again: still “${now}”.` : `Graded again: “${was}” became “${now}”.`;
+    cur.open = { ...cur.open, why: true };
   } catch (error) {
     cur.regraded = `Could not grade again: ${error.message}`;
   }
@@ -1159,73 +1240,92 @@ function endSession() {
 
 function summaryView() {
   const results = P.results;
-  const graded = results.filter((r) => !r.grade.skipped);
-  const average = graded.length ? Math.round(graded.reduce((sum, r) => sum + r.grade.score, 0) / graded.length) : null;
-  // A sentence counts as missed when its last rating in the session was Forgot or Hard.
+  // A sentence counts once, by its last rating in the session.
   const last = new Map();
   results.forEach((r) => last.set(r.item.chinese, r));
-  const missed = [...last.values()].filter((r) => r.rating === "forgot" || r.rating === "hard");
+  const finals = [...last.values()];
+  const count = (...ids) => finals.filter((r) => ids.includes(r.rating)).length;
+  const recalled = count("recalled", "easy"), hard = count("hard"), forgot = count("forgot");
+  const missed = finals.filter((r) => r.rating === "forgot" || r.rating === "hard");
   const started = P.startedAt || 0;
   const { recovered, notes } = sessionNotes(results.filter((r) => r.rating), (state.log || []).filter((e) => e.t < started));
   const retryMissed = () => beginSession(missed.map((r, i) => ({ ...r.item, id: `${r.item.id}-m${i}`, tries: 0 })));
+  const seg = (n, cls) => { const el = h("i", { class: cls }); el.style.flexGrow = String(n); return n ? el : null; };
+  const n = finals.length;
 
-  return h("section", { class: "card" },
-    h("h1", {}, "Session finished"),
-    h("div", { class: "stats" },
-      h("div", { class: "stat" }, h("b", {}, last.size), h("span", {}, last.size === 1 ? "sentence" : "sentences")),
-      h("div", { class: "stat" }, h("b", {}, average ?? "–"), h("span", {}, "average score")),
-      h("div", { class: "stat" }, h("b", {}, missed.length), h("span", {}, "to practise again"))),
-    results.length > graded.length && h("p", { class: "muted small" }, "Sentences where you chose Show answer are left out of the average."),
-    h("div", { class: "row summary-actions" },
-      missed.length ? h("button", { class: "btn primary grow", type: "button", onclick: retryMissed }, missed.length === 1 ? "Retry the 1 missed sentence" : `Retry the ${missed.length} missed sentences`) : null,
-      h("button", { class: missed.length ? "btn" : "btn primary grow", type: "button", onclick: () => { P = { phase: "setup" }; render(); } }, "New session")),
-    notes.length ? [h("h3", {}, "What this session showed"),
-      h("ul", { class: "points shown" }, notes.map((n) => h("li", {}, h("b", n.hanzi ? { class: "hanzi", lang: "zh-Hans" } : {}, n.label), ": ", n.text)))] : null,
-    recovered.length ? [h("h3", {}, recovered.length === 1 ? "Missed last time, recalled now" : `Missed last time, recalled now (${recovered.length})`),
-      h("ul", { class: "points recovered" }, recovered.map((r) => h("li", {}, h("span", { class: "hanzi", lang: "zh-Hans" }, r.item.chinese), h("span", { class: "muted" }, ` ${r.item.english}`))))] : null,
-    weekGoal(),
-    h("h3", {}, "Sentences"),
-    results.map((r) => attemptRow({ ...r.grade, rating: r.rating, english: r.item.english, chinese: r.item.chinese, words: r.item.words, hsk: r.item.hsk, src: r.item.src, ref: r.item.ref, sentenceNote: r.item.note, answer: r.answer })));
+  return h("section", { class: "stage summary" },
+    h("div", { class: "stage-body" },
+      h("h1", {}, "Done for now"),
+      h("p", { class: "plan" }, `${n} ${n === 1 ? "sentence" : "sentences"}. ${recalled} recalled${missed.length ? `, ${missed.length} coming back soon` : ""}.`),
+      h("div", {},
+        h("div", { class: "split-bar", role: "img", "aria-label": `${recalled} recalled, ${hard} hard, ${forgot} forgot` }, seg(recalled, "good"), seg(hard, "mid"), seg(forgot, "low")),
+        h("div", { class: "row muted small split-key" }, h("span", {}, `${recalled} recalled`), h("span", {}, `${hard} hard`), h("span", {}, `${forgot} forgot`))),
+      notes.length || recovered.length ? h("div", { class: "panel" },
+        h("div", { class: "eyebrow" }, "What this session showed"),
+        h("ul", { class: "points shown" },
+          notes.map((x) => h("li", {}, h("b", x.hanzi ? { class: "hanzi", lang: "zh-Hans" } : {}, x.label), ": ", x.text)),
+          recovered.length ? h("li", { class: "recovered" }, "Missed last time, recalled now: ", recovered.map((r, k) => [k ? " " : "", h("span", { class: "hanzi", lang: "zh-Hans" }, r.item.chinese)])) : null)) : null,
+      weekGoal(),
+      h("div", { class: "row summary-actions" },
+        h("button", { class: "btn big", type: "button", id: "see-all", onclick: () => { P.showList = !P.showList; render(); } }, P.showList ? "Hide the sentences" : `See ${results.length === 1 ? "the sentence" : `all ${results.length} answers`}`),
+        missed.length ? h("button", { class: "btn big", type: "button", id: "retry-missed", onclick: retryMissed }, `Retry the ${missed.length} missed`) : null,
+        h("button", { class: "btn primary grow big", type: "button", id: "finish", onclick: () => { P = { phase: "setup" }; render(); window.scrollTo(0, 0); } }, "Finish")),
+      P.showList ? h("div", { class: "panel list" }, results.map((r) => attemptRow({ ...r.grade, rating: r.rating, english: r.item.english, chinese: r.item.chinese, words: r.item.words, hsk: r.item.hsk, src: r.item.src, ref: r.item.ref, sentenceNote: r.item.note, answer: r.answer }))) : null));
 }
 
-// ---------- history ----------
+// ---------- sentences (history) ----------
 
+const DAY_MS = 86400000;
+function whenBack(chinese, now = Date.now()) {
+  const review = state.reviews.find((r) => r.chinese === chinese);
+  if (!review) return "";
+  return review.due <= now ? "due now" : `back in ${intervalText((review.due - now) / DAY_MS)}`;
+}
+
+// One practised sentence: a line that opens into the feedback it got.
 function attemptRow(a) {
-  const changed = a.corrected && hanOnly(a.corrected) !== hanOnly(a.answer);
-  return h("details", { class: "hist" },
+  const v = verdictOf(a, Boolean(a.answer));
+  const body = () => {
+    const cmp = comparison(a, a.answer || "", a);
+    return [cmp.lineup, takeaway(a, cmp, null), whyContent(a, cmp, null),
+      h("div", { class: "eyebrow" }, "Reference answer"), referenceBlock(a, { selected: -1 })];
+  };
+  const row = h("details", { class: "hist" },
     h("summary", {},
-      h("div", { class: `score sm ${a.answer ? scoreClass(a.score) : "none"}` }, a.answer ? a.score : "–"),
-      h("div", { class: "grow" },
-        h("div", { class: "en" }, a.english),
-        a.answer ? h("div", { class: "zh", lang: "zh-Hans" }, a.answer) : h("div", { class: "muted small" }, "Answer shown"),
-        h("div", { class: "when" }, [a.at && new Date(a.at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }), a.review && "review", a.rating && `rated ${RATINGS.find((r) => r.id === a.rating)?.label || a.rating}`, a.theme].filter(Boolean).join(" · ")))),
-    h("div", { class: "body" },
-      a.answer && ratingChips(a),
-      changed ? fixBlock(a, a.answer, a, null) : a.issues?.length ? [h("h3", {}, "What to fix"), issueList(a.issues)] : null,
-      a.answer && naturalBlock(a),
-      h("h3", {}, "Reference answer", a.hsk ? h("span", { class: "tag inline" }, a.hsk) : null),
-      referenceBlock(a, { selected: -1 }),
-      a.answer && compareBlock(a, a.answer, a, null),
-      a.sentenceNote && [h("h3", {}, "About this sentence"), h("p", {}, a.sentenceNote)],
-      a.strengths?.length ? [h("h3", {}, "What worked"), h("ul", { class: "points" }, a.strengths.map((t) => h("li", {}, t)))] : null,
-      a.note && [h("h3", {}, "For next time"), h("p", {}, a.note)]));
+      h("span", { class: `verdict-tag ${v.tone}` }, v.word),
+      h("span", { class: "grow hist-text" },
+        h("span", { class: "en muted" }, a.english),
+        h("span", { class: `zh${a.answer ? "" : " muted"}`, lang: "zh-Hans" }, a.answer || a.chinese)),
+      h("span", { class: "when muted small" },
+        h("span", {}, a.at ? new Date(a.at).toLocaleDateString([], { month: "short", day: "numeric" }) : (a.rating ? `rated ${RATINGS.find((r) => r.id === a.rating)?.label || a.rating}` : "")),
+        h("span", {}, whenBack(a.chinese))),
+      icon("down")));
+  // Built on first opening: a long list stays light.
+  row.addEventListener("toggle", () => { if (row.open && row.children.length === 1) row.append(h("div", { class: "body" }, body())); });
+  return row;
 }
 
-function historyView() {
+let sentenceFilter = "all";
+let sentenceLimit = 60;
+function sentencesView() {
   const list = state.history;
-  if (!list.length) {
-    return h("section", { class: "card" }, h("h1", {}, "History"), h("p", { class: "lede" }, "Sentences you practise will be listed here with your answers and feedback."));
-  }
-  const graded = list.filter((a) => a.answer);
-  const average = graded.length ? Math.round(graded.reduce((s, a) => s + a.score, 0) / graded.length) : 0;
-  return h("section", { class: "card" },
-    h("h1", {}, "History"),
-    h("div", { class: "stats" },
-      h("div", { class: "stat" }, h("b", {}, list.length), h("span", {}, "sentences practised")),
-      h("div", { class: "stat" }, h("b", {}, graded.length ? average : "–"), h("span", {}, "average score")),
-      h("div", { class: "stat" }, h("b", {}, state.reviews.length), h("span", {}, "in review"))),
-    h("h3", {}, "Most recent first"),
-    list.map(attemptRow));
+  const now = Date.now();
+  const dueSoon = new Set(state.reviews.filter((r) => r.due <= now + 7 * DAY_MS).map((r) => r.chinese));
+  const filters = {
+    all: ["All", () => true],
+    missed: ["Missed", (a) => !a.answer || a.rating === "forgot" || a.rating === "hard" || (!a.rating && a.score < PASS_SCORE)],
+    due: ["Due this week", (a) => dueSoon.has(a.chinese)],
+    disputed: ["Disputed", (a) => a.disputed || a.referenceOverride],
+  };
+  const shown = list.filter(filters[sentenceFilter][1]);
+  if (!list.length) return h("p", { class: "lede" }, "Sentences you practise will be listed here with your answers and feedback.");
+  return [
+    h("div", { class: "chips-row", role: "group", "aria-label": "Show" },
+      Object.entries(filters).map(([key, [label, test]]) => h("button", { class: "pill", type: "button", "data-filter": key, "aria-pressed": String(sentenceFilter === key), onclick: () => { sentenceFilter = key; sentenceLimit = 60; render(); } }, `${label} ${list.filter(test).length}`))),
+    shown.length ? h("div", { class: "panel list" }, shown.slice(0, sentenceLimit).map(attemptRow)) : h("p", { class: "muted" }, "Nothing here."),
+    shown.length > sentenceLimit ? h("button", { class: "btn", type: "button", onclick: () => { sentenceLimit += 60; render(); } }, `Show more (${shown.length - sentenceLimit} left)`) : null,
+    h("p", { class: "muted small" }, "Tap a row to see the feedback it got. Most recent first."),
+  ];
 }
 
 // ---------- progress ----------
@@ -1251,10 +1351,10 @@ function svg(tag, attrs, ...children) {
 
 // Average score per week as one line. Weeks with no practice leave a gap;
 // weeks with fewer than five sentences are drawn hollow, as they move a lot by chance.
-function scoreLine(weeks) {
+function scoreLine(weeks, { unit = "", what = "average" } = {}) {
   const W = 640, H = 230, left = 34, right = 40, top = 16, bottom = 30;
   const have = weeks.filter((w) => w.score != null);
-  if (!have.length) return h("p", { class: "muted small" }, "No graded sentences in the last eight weeks yet.");
+  if (!have.length) return h("p", { class: "muted small" }, "Nothing rated in the last eight weeks yet.");
   const lo = Math.max(0, Math.floor((Math.min(...have.map((w) => w.score)) - 8) / 10) * 10);
   const x = (i) => left + (i * (W - left - right)) / (weeks.length - 1);
   const y = (v) => top + ((100 - v) * (H - top - bottom)) / (100 - lo);
@@ -1272,16 +1372,16 @@ function scoreLine(weeks) {
 
   const tip = h("div", { class: "chart-tip", role: "status" }, "Tap a point for that week's details.");
   const date = (t) => new Date(t).toLocaleDateString([], { month: "short", day: "numeric" });
-  const show = (w) => { tip.textContent = `Week ending ${date(w.end)}: average ${Math.round(w.score)} over ${w.n} ${w.n === 1 ? "sentence" : "sentences"}${w.n < 5 ? " (too few to read much into)" : ""}.`; };
+  const show = (w) => { tip.textContent = `Week ending ${date(w.end)}: ${what} ${Math.round(w.score)}${unit} over ${w.n} ${w.n === 1 ? "sentence" : "sentences"}${w.n < 5 ? " (too few to read much into)" : ""}.`; };
   const lastIdx = weeks.map((w) => w.score != null).lastIndexOf(true);
 
-  const chart = svg("svg", { viewBox: `0 0 ${W} ${H}`, class: "chart", role: "img", "aria-label": `Average score by week: ${have.map((w) => `${date(w.end)} ${Math.round(w.score)}`).join(", ")}` },
+  const chart = svg("svg", { viewBox: `0 0 ${W} ${H}`, class: "chart", role: "img", "aria-label": `By week, ${what}: ${have.map((w) => `${date(w.end)} ${Math.round(w.score)}`).join(", ")}` },
     ticks.map((v) => [svg("line", { class: "grid", x1: left, x2: W - right, y1: y(v), y2: y(v) }), svg("text", { class: "axis", x: left - 8, y: y(v) + 4, "text-anchor": "end" }, v)]),
     weeks.map((w, i) => (i % 2 === (weeks.length - 1) % 2 ? svg("text", { class: "axis", x: x(i), y: H - 8, "text-anchor": "middle" }, date(w.end)) : null)),
     runs.map((pts) => svg("path", { class: "line", d: pts.map((p, i) => `${i ? "L" : "M"}${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(" ") })),
     weeks.map((w, i) => (w.score == null ? null : [
       svg("circle", { class: w.n < 5 ? "dot hollow" : "dot", cx: x(i), cy: y(w.score), r: 5 }),
-      i === lastIdx ? svg("text", { class: "value", x: x(i) + 10, y: y(w.score) + 5 }, Math.round(w.score)) : null,
+      i === lastIdx ? svg("text", { class: "value", x: x(i) + 10, y: y(w.score) + 5 }, `${Math.round(w.score)}${unit}`) : null,
       (() => { const hit = svg("circle", { class: "hit", cx: x(i), cy: y(w.score), r: 20, tabindex: 0 }); hit.addEventListener("pointerenter", () => show(w)); hit.addEventListener("click", () => show(w)); hit.addEventListener("focus", () => show(w)); return hit; })(),
     ])));
   return h("div", {}, chart, tip);
@@ -1309,18 +1409,37 @@ function strengthRows(rows, overall, format = (k) => k, hanzi = false) {
 
 function progressView() {
   const log = state.log || [];
+  const head = h("div", { class: "row between page-head" },
+    h("h1", {}, "Progress"),
+    h("div", { class: "segmented", role: "group", "aria-label": "View" },
+      [["overview", "Overview"], ["sentences", "Sentences"]].map(([key, label]) => h("button", { type: "button", "data-tab": key, "aria-pressed": String(progressTab === key), onclick: () => { progressTab = key; render(); } }, label))));
+  if (progressTab === "sentences") return h("section", { class: "page" }, head, sentencesView());
   if (!log.length) {
-    return h("section", { class: "card" }, h("h1", {}, "Progress"), h("p", { class: "lede" }, "Rate a few sentences and your progress will appear here: recall on reviews, score trends, weak and strong areas, and what is coming up."));
+    return h("section", { class: "page" }, head, h("p", { class: "lede" }, "Rate a few sentences and your progress will appear here: how much you recall, weak and strong areas, and what is coming up."));
   }
   const now = Date.now();
   const recall = recallRate(log);
-  const week = log.filter((e) => now - e.t <= 7 * 86400000).length;
-  const weeks = weeklyScores(log);
+  const weeks = weeklyRecall(log);
   const fc = forecast(state.reviews);
   const cal = calendar(log);
   const calMax = Math.max(1, ...cal.map((d) => d.n));
   const dayName = (t) => new Date(t).toLocaleDateString([], { weekday: "short" });
   const today = new Date(now).setHours(0, 0, 0, 0);
+  const kl = state.knownLog || [];
+  const monthAgo = [...kl].reverse().find((k) => now - k.t >= 30 * DAY_MS) || kl[0];
+  const gained = monthAgo ? known.chars.size - monthAgo.chars : 0;
+
+  // Weakest and strongest areas, themes and grammar patterns together.
+  const areas = [...breakdown(log, "th").map((r) => ({ ...r, hanzi: false })), ...breakdown(log, "g").map((r) => ({ ...r, hanzi: true }))]
+    .map((r) => ({ ...r, share: 1 - r.missRate })).sort((a, b) => a.share - b.share);
+  const weakest = areas.slice(0, 3);
+  const strongest = areas.slice(3).slice(-2).reverse();
+  const areaRow = (r) => {
+    const fill = h("i", { class: r.share < 0.6 ? "low" : r.share < 0.8 ? "mid" : "good" });
+    fill.style.width = `${Math.max(3, r.share * 100)}%`;
+    return h("div", { class: "area-row", title: `${r.key}: ${r.n} sentences in the last 60 days` },
+      h("span", { class: `area-name${r.hanzi ? " hanzi" : ""}` }, r.key), h("div", { class: "area-track" }, fill), h("span", { class: "muted" }, pct(r.share)));
+  };
 
   // How much of the bank is within reach.
   let reach = null;
@@ -1328,61 +1447,42 @@ function progressView() {
     const base = { known, allowedNew: null, maxNewWordsPct: 100 };
     reach = { total: bankReady().rows.length, onlyKnown: fitting({ ...base, maxNewPct: 0 }).length, oneFifth: fitting({ ...base, maxNewPct: 20 }).length };
   }
-  const kl = state.knownLog || [];
-  const first = kl[0];
+  const graded = log.filter((e) => e.sc != null && now - e.t <= 60 * DAY_MS);
+  const overall = graded.length ? graded.reduce((sum, e) => sum + e.sc, 0) / graded.length : 0;
 
-  return [
-    h("section", { class: "card" },
-      h("h1", {}, "Progress"),
-      h("div", { class: "stats" },
-        h("div", { class: "stat" }, h("b", {}, recall.n >= 10 ? pct(recall.rate) : "–"), h("span", {}, recall.n >= 10 ? `recalled on review, last 30 days (${recall.n} reviews)` : `recall on review: needs 10 reviews (${recall.n} so far)`)),
-        h("div", { class: "stat" }, h("b", {}, week), h("span", {}, "sentences in the last 7 days")),
-        h("div", { class: "stat" }, h("b", {}, state.reviews.length), h("span", {}, `in review, ${fc[0]} due today`))),
-      h("h3", {}, "Average score by week"),
-      scoreLine(weeks)),
-
-    (() => {
-      const graded = log.filter((e) => e.sc != null && now - e.t <= 60 * 86400000);
-      const overall = graded.length ? graded.reduce((sum, e) => sum + e.sc, 0) / graded.length : 0;
-      const themes = breakdown(log, "th");
-      const scored = themes.filter((r) => r.score != null).sort((a, b) => a.score - b.score);
-      const headline = scored.length >= 2
-        ? ["Weakest theme: ", h("b", {}, scored[0].key), ` (${Math.round(scored[0].score)}). Strongest: `, h("b", {}, scored[scored.length - 1].key), ` (${Math.round(scored[scored.length - 1].score)}).`]
-        : "Bars show your average score in each area over the last 60 days.";
-      return h("section", { class: "card" },
-        h("h2", {}, "Where you are strong and weak"),
-        h("p", {}, headline),
-        h("div", { class: "s-legend muted small" },
-          h("span", {}, h("i", { class: "s-avg key" }), ` your overall average (${Math.round(overall)})`),
-          h("span", {}, "bar = average score, 0 to 100"),
-          h("span", {}, "right-hand number = sentences")),
-        h("h3", {}, "Themes"), strengthRows(themes, overall),
-        h("h3", {}, "Grammar patterns"), strengthRows(breakdown(log, "g"), overall, (k) => k, true),
-        h("h3", {}, "HSK levels"), strengthRows(breakdown(log, "h"), overall, (k) => (k === 7 ? "HSK 7-9" : `HSK ${k}`)),
-        h("h3", {}, "Most common mistakes"),
-        h("p", { class: "muted small" }, "How often each kind of mistake appeared, with its share of graded answers."),
-        mistakeBars(log));
-    })(),
-
-    h("section", { class: "card" },
-      h("h2", {}, "Coming up and recent days"),
+  return h("section", { class: "page" }, head,
+    h("div", { class: "tiles" },
+      h("div", { class: "panel stat-tile" }, h("b", {}, recall.n >= 10 ? pct(recall.rate) : "–"), h("span", { class: "muted" }, recall.n >= 10 ? "of reviews recalled, last 30 days" : `recall on reviews: needs 10 (${recall.n} so far)`)),
+      h("div", { class: "panel stat-tile" }, h("b", {}, state.reviews.length), h("span", { class: "muted" }, `sentences in review, ${fc[0]} due today`)),
+      h("div", { class: "panel stat-tile" }, h("b", {}, known.chars.size), h("span", { class: "muted" }, gained > 0 ? `characters known, +${gained} in a month` : "characters known"))),
+    h("div", { class: "two" },
+      h("div", { class: "panel" }, h("div", { class: "eyebrow" }, "Share recalled, by week"), scoreLine(weeks, { unit: "%", what: "recalled" })),
+      h("div", { class: "panel" },
+        h("div", { class: "eyebrow" }, "Weakest and strongest"),
+        areas.length ? [weakest.map(areaRow), strongest.length ? h("hr", {}) : null, strongest.map(areaRow)]
+          : h("p", { class: "muted small" }, "An area appears once it has 5 sentences in the last 60 days."),
+        h("div", { class: "muted small" }, "Share of sentences recalled in each theme or pattern."))),
+    h("details", { class: "panel more-progress" },
+      h("summary", {}, "All themes, patterns and mistake types"),
+      h("div", { class: "s-legend muted small" },
+        h("span", {}, h("i", { class: "s-avg key" }), ` your overall average score (${Math.round(overall)})`),
+        h("span", {}, "bar = average score, 0 to 100"),
+        h("span", {}, "right-hand number = sentences")),
+      h("h3", {}, "Themes"), strengthRows(breakdown(log, "th"), overall),
+      h("h3", {}, "Grammar patterns"), strengthRows(breakdown(log, "g"), overall, (k) => k, true),
+      h("h3", {}, "HSK levels"), strengthRows(breakdown(log, "h"), overall, (k) => (k === 7 ? "HSK 7-9" : `HSK ${k}`)),
+      h("h3", {}, "Most common mistakes"),
+      mistakeBars(log)),
+    h("details", { class: "panel more-progress" },
+      h("summary", {}, "Coming up, and days practised"),
       h("h3", {}, "Reviews due in the next 7 days"),
-      barChart(fc.map((n, i) => ({ value: n, caption: i === 0 ? "Today" : dayName(today + i * 86400000) })), { max: Math.max(5, ...fc), title: "Reviews due on each of the next seven days", label: (it) => `${it.value}` }),
+      barChart(fc.map((n, i) => ({ value: n, caption: i === 0 ? "Today" : dayName(today + i * DAY_MS) })), { max: Math.max(5, ...fc), title: "Reviews due on each of the next seven days", label: (it) => `${it.value}` }),
       h("p", { class: "muted small" }, `Today includes anything overdue. At most 40 reviews are given per day; ${reviewsLeftToday()} left today.`),
       h("h3", {}, "Days practised, last 12 weeks"),
       h("div", { class: "cal", role: "img", "aria-label": "Sentences practised on each of the last 84 days" },
         cal.map((d) => h("i", { class: `cal-day l${d.n === 0 ? 0 : Math.min(4, 1 + Math.floor((d.n / calMax) * 3))}`, title: `${new Date(d.date).toLocaleDateString([], { month: "short", day: "numeric" })}: ${d.n}` }))),
-      h("p", { class: "muted small" }, `Oldest at the top left, today at the bottom right. A stronger colour means more sentences. ${cal.filter((d) => d.n).length} of 84 days practised.`)),
-
-    h("section", { class: "card" },
-      h("h2", {}, "Characters and words"),
-      h("div", { class: "stats" },
-        h("div", { class: "stat" }, h("b", {}, known.chars.size), h("span", {}, first && first.chars !== known.chars.size ? `characters known (${known.chars.size - first.chars >= 0 ? "+" : ""}${known.chars.size - first.chars} since ${new Date(first.t).toLocaleDateString([], { month: "short", day: "numeric" })})` : "characters known")),
-        h("div", { class: "stat" }, h("b", {}, known.wordSet.size), h("span", {}, first && first.words !== known.wordSet.size ? `words known (${known.wordSet.size - first.words >= 0 ? "+" : ""}${known.wordSet.size - first.words})` : "words known"))),
-      reach ? h("p", {}, `Of the ${reach.total.toLocaleString()} sentences in the bank, `, h("b", {}, reach.onlyKnown.toLocaleString()), " use only characters you know and ", h("b", {}, reach.oneFifth.toLocaleString()), " have at most 20% new characters.")
-        : h("p", { class: "muted small" }, "Loading the sentence bank…"),
-      h("p", { class: "muted small" }, "Known characters and words change when you import a newer Hanly file or tap “I know” on a word in feedback.")),
-  ];
+      h("p", { class: "muted small" }, `Oldest at the top left, today at the bottom right. A stronger colour means more sentences. ${cal.filter((d) => d.n).length} of 84 days practised.`),
+      reach ? h("p", { class: "small" }, `Of the ${reach.total.toLocaleString()} sentences in the bank, `, h("b", {}, reach.onlyKnown.toLocaleString()), " use only characters you know and ", h("b", {}, reach.oneFifth.toLocaleString()), " have at most 20% new characters.") : null));
 }
 
 function mistakeBars(log) {
@@ -1577,25 +1677,43 @@ function settingsView() {
   const hskCard = h("section", { class: "card" },
     h("h2", {}, "HSK version"),
     h("div", { class: "field" }, h("label", { for: "hsk" }, "Level lists used for the new-character cap"), hskSelect,
-      h("div", { class: "hint" }, hskLabel() ? `Current cap: ${hskLabel()}. Change the level on the Practice screen.` : "No cap is set. Change it on the Practice screen.")));
+      h("div", { class: "hint" }, hskLabel() ? `Current cap: ${hskLabel()}. Change the level under Practice.` : "No cap is set. Change it under Practice.")));
 
   // --- Practice options
   const seg = (key, options) => h("div", { class: "segmented", role: "group" },
-    options.map(([value, label]) => h("button", { type: "button", "aria-pressed": String(s[key] === value), onclick: () => set(key, value) }, label)));
+    options.map(([value, label]) => h("button", { type: "button", "aria-pressed": String((s[key] ?? "auto") === value || s[key] === value), onclick: () => set(key, value) }, label)));
+  const row = (title, hint, control) => h("div", { class: "set-row" },
+    h("div", { class: "grow" }, h("div", { class: "set-title" }, title), hint ? h("div", { class: "muted small" }, hint) : null), control);
+  const pctLabel = h("span", { class: "muted" }, newPctText(s.maxNewPct));
+  const wordsLabel = h("span", { class: "muted" }, newPctText(s.maxNewWordsPct));
   const practiceCard = h("section", { class: "card" },
     h("h2", {}, "Practice"),
+    row("Sentences per session", "Reviews come first, then new ones.", seg("sessionLength", [[5, "5"], [10, "10"], [15, "15"], [20, "20"]])),
+    row("Weekly goal", "Practice days per week. Nothing is lost if you miss it.", seg("weeklyGoal", [[0, "None"], [2, "2"], [3, "3"], [4, "4"], [5, "5"], [6, "6"], [7, "7"]])),
+    row("Show words and pinyin straight away", "Otherwise they are one tap away, under Words.", seg("wordsOpen", [[true, "On"], [false, "Off"]])),
+    row("Find the change yourself first", "Tap what was corrected before seeing why.", seg("spotFirst", [[true, "On"], [false, "Off"]])),
+    row("Appearance", "Auto follows your device's light or dark setting.", seg("appearance", [["auto", "Auto"], ["light", "Light"], ["dark", "Dark"]])),
+    h("h3", {}, "New material per sentence"),
     h("div", { class: "field" },
-      h("div", { class: "label" }, "Weekly goal (practice days)"),
-      seg("weeklyGoal", [[0, "None"], [2, "2"], [3, "3"], [4, "4"], [5, "5"], [6, "6"], [7, "7"]]),
-      h("div", { class: "hint" }, "The Practice screen shows how the week is going. Nothing is lost if a week falls short.")),
+      h("div", { class: "row between" }, h("label", { for: "maxnew" }, "New characters"), pctLabel),
+      h("input", { type: "range", id: "maxnew", min: "0", max: "100", step: "5", value: String(s.maxNewPct),
+        oninput: (e) => { pctLabel.textContent = newPctText(Number(e.target.value)); },
+        onchange: (e) => set("maxNewPct", Number(e.target.value)) }),
+      h("div", { class: "hint" }, "The largest share of a sentence's characters that may be ones you have not learned.")),
     h("div", { class: "field" },
-      h("div", { class: "label" }, "Who judges which of two correct wordings is more natural"),
+      h("div", { class: "row between" }, h("label", { for: "maxnewwords" }, "New words"), wordsLabel),
+      h("input", { type: "range", id: "maxnewwords", min: "0", max: "100", step: "5", value: String(s.maxNewWordsPct),
+        oninput: (e) => { wordsLabel.textContent = newPctText(Number(e.target.value)); },
+        onchange: (e) => set("maxNewWordsPct", Number(e.target.value)) }),
+      h("div", { class: "hint" }, "A word is known if you studied it in Hanly, marked it here, or it is a single character you know.")),
+    h("div", { class: "field" },
+      h("div", { class: "label" }, `New characters and grammar up to (${s.hskScheme === "old" ? "HSK 2.0" : "HSK 3.0"})`),
+      seg("hskCap", [[1, "1"], [2, "2"], [3, "3"], [4, "4"], [5, "5"], [6, "6"], [0, "None"]])));
+  const verdictCard = h("section", { class: "card" },
+    h("h2", {}, "Which wording is more natural"),
+    h("div", { class: "field" },
       seg("verdictModel", [["strong", MODELS.find((m) => m.id === verdictModel("strong", s.model))?.label || "Strongest model"], ["same", "The grading model"], ["off", "Nobody"]]),
-      h("div", { class: "hint" }, "Asked separately when your answer is correct but worded differently from the reference. The two sentences are shown without saying which is yours. A stronger model costs a little more per answer.")),
-    h("div", { class: "field" },
-      h("div", { class: "label" }, "Find the change before the explanation"),
-      seg("spotFirst", [[true, "On"], [false, "Off"]]),
-      h("div", { class: "hint" }, "When your answer needed a correction, you first tap what changed, then see why.")));
+      h("div", { class: "hint" }, "Asked separately when your answer is correct but worded differently from the reference. The two sentences are shown without saying which is yours. A stronger model costs a little more per answer.")));
 
   // --- Backup
   const restore = filePicker("restore", "Choose backup file", async (f) => {
@@ -1614,7 +1732,7 @@ function settingsView() {
     h("div", { class: "field" }, h("button", { class: "btn", type: "button", onclick: downloadBackup }, "Download backup")),
     h("div", { class: "field" }, h("label", { for: "restore" }, "Restore from a backup"), restore,
       h("div", { class: "hint" }, "Replaces everything in the app on this device except API keys.")),
-    h("div", { class: "field" }, h("button", { class: "btn", type: "button", onclick: () => { state.onboarded = false; save(); P = { phase: "setup" }; go("practice"); } }, "Run first-time setup again")));
+    h("div", { class: "field" }, h("button", { class: "btn", type: "button", onclick: () => { state.onboarded = false; obStep = 0; save(); P = { phase: "setup" }; go("practice"); } }, "Run first-time set-up again")));
 
   const dangerCard = h("section", { class: "card danger-zone" },
     h("h2", {}, "Delete data"),
@@ -1647,8 +1765,23 @@ function settingsView() {
     h("p", { class: "small muted", id: "version" }, MODULE_VERSION === APP_VERSION
       ? `App version ${APP_VERSION}.`
       : `App version ${APP_VERSION}, but an older part (${MODULE_VERSION}) is still loaded. Reload the page.`));
-  return [accountCard(), apiCard, practiceCard, hanlyCard, hskCard, dataCard, dangerCard, about].filter(Boolean);
+  const groups = [
+    ["practice", "Practice", [practiceCard]],
+    ["know", "What you know", [hanlyCard, hskCard]],
+    ["ai", "AI grading", [apiCard, verdictCard]],
+    ["account", "Account and sync", [accountCard() || h("section", { class: "card" }, h("h2", {}, "Account"), h("p", { class: "muted" }, "Accounts are not set up for this copy of the app. Your progress stays on this device; use a backup to move it."))]],
+    ["data", "Your data", [dataCard, dangerCard]],
+    ["about", "About and credits", [about]],
+  ];
+  const current = groups.find((g) => g[0] === settingsTab) || groups[0];
+  return h("section", { class: "page settings" },
+    h("div", { class: "set-nav" },
+      h("h1", {}, "Settings"),
+      h("div", { class: "set-list", role: "group", "aria-label": "Settings sections" },
+        groups.map(([key, label]) => h("button", { type: "button", "data-set": key, "aria-pressed": String(key === current[0]), onclick: () => { settingsTab = key; flash = null; render(); window.scrollTo(0, 0); } }, label)))),
+    h("div", { class: "set-pane" }, current[2]));
 }
+
 
 function downloadBackup() {
   const blob = new Blob([exportData()], { type: "application/json" });

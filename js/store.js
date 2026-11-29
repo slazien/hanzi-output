@@ -19,6 +19,8 @@ export const DEFAULTS = {
     sessionLength: 10,
     weeklyGoal: 0, // practice days aimed for each week; 0 = no goal
     verdictModel: "strong", // who judges which of two correct wordings is more natural: strong | same | off
+    wordsOpen: false, // show the reference's words and pinyin without a tap
+    appearance: "auto", // auto | light | dark
     spotFirst: true, // find the change yourself before the explanation
     grammar: "", // pattern text, "" = any
     theme: "", // one theme, or "" for a random mix

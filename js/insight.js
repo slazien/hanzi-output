@@ -142,6 +142,18 @@ export function weeklyScores(log, weeks = 8, now = Date.now()) {
   return out;
 }
 
+// Share of rated sentences recalled (Recalled or Easy) in each of the last
+// `weeks` weeks, oldest first, as a percentage in `score`.
+export function weeklyRecall(log, weeks = 8, now = Date.now()) {
+  const out = [];
+  for (let k = weeks - 1; k >= 0; k--) {
+    const end = now - k * 7 * DAY;
+    const rated = log.filter((e) => e.r && e.t > end - 7 * DAY && e.t <= end);
+    out.push({ end, n: rated.length, score: rated.length ? (rated.filter((e) => e.r >= 3).length / rated.length) * 100 : null });
+  }
+  return out;
+}
+
 // Results grouped by a field of the log, over the last `days`.
 export function breakdown(log, field, days = 60, minN = 5, now = Date.now()) {
   const groups = new Map();
