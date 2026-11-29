@@ -33,6 +33,91 @@ export const CONVENTIONS = {
   none: "No naturalness problem",
 };
 
+const hanChars = (text) => [...String(text || "")].filter((c) => c >= "一" && c <= "鿿");
+
+// Lines two sentences up, character by character. Returns the pieces in
+// order: { a, b, same, ai, bi }, where a is from the answer, b from the
+// reference (either may be empty) and ai / bi are where they start.
+export function alignChars(answer, reference, words = null) {
+  const x = hanChars(answer), y = hanChars(reference);
+  const n = x.length, m = y.length;
+  // Which reference word each character belongs to, so that a match is not
+  // split across a word (要是 stays together) when two line-ups tie.
+  const wordOf = [];
+  (words || []).forEach((w, k) => hanChars(w.text).forEach(() => wordOf.push(k)));
+  const sameWord = (j) => wordOf.length === m && j > 0 && wordOf[j] === wordOf[j - 1];
+  // A run of matches scores a little extra, most inside one reference word,
+  // and matches far from the same relative position score a little less.
+  const run = (j) => (sameWord(j) ? 1 : wordOf.length === m ? 0 : 0.5);
+  const hit = (i, j) => 1 - 0.3 * Math.abs(i / n - j / m);
+  // M: best score ending with x[i-1] matched to y[j-1]; G: ending in a gap.
+  const NEG = -1e9;
+  const M = Array.from({ length: n + 1 }, () => new Float64Array(m + 1).fill(NEG));
+  const G = Array.from({ length: n + 1 }, () => new Float64Array(m + 1).fill(NEG));
+  G[0].fill(0);
+  for (let i = 0; i <= n; i++) G[i][0] = 0;
+  for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++) {
+    if (x[i - 1] === y[j - 1]) M[i][j] = hit(i, j) + Math.max(M[i - 1][j - 1] + run(j - 1), G[i - 1][j - 1]);
+    G[i][j] = Math.max(M[i - 1][j], G[i - 1][j], M[i][j - 1], G[i][j - 1]);
+  }
+  const ops = [];
+  let i = n, j = m, inM = M[n][m] >= G[n][m];
+  while (i > 0 || j > 0) {
+    if (inM) {
+      ops.push([true, x[i - 1], y[j - 1], i - 1, j - 1]);
+      inM = M[i - 1][j - 1] + run(j - 1) >= G[i - 1][j - 1] && M[i - 1][j - 1] > NEG / 2;
+      i--; j--;
+    } else if (i > 0 && (j === 0 || Math.max(M[i - 1][j], G[i - 1][j]) >= Math.max(M[i][j - 1], G[i][j - 1]))) {
+      ops.push([false, x[i - 1], "", i - 1, j]);
+      inM = M[i - 1][j] >= G[i - 1][j] && M[i - 1][j] > NEG / 2;
+      i--;
+    } else {
+      ops.push([false, "", y[j - 1], i, j - 1]);
+      inM = M[i][j - 1] >= G[i][j - 1] && M[i][j - 1] > NEG / 2;
+      j--;
+    }
+  }
+  const segs = [];
+  for (const [same, a, b, ai, bi] of ops.reverse()) {
+    const last = segs[segs.length - 1];
+    if (last && last.same === same) { last.a += a; last.b += b; } else segs.push({ same, a, b, ai, bi });
+  }
+  // A differing piece that starts or ends inside a reference word takes the
+  // rest of that word from its matching neighbours (没空 / 没有时间, not 空 / 有时间).
+  if (wordOf.length === m) {
+    for (let k = 0; k < segs.length; k++) {
+      const s = segs[k];
+      if (s.same || !s.b) continue;
+      const prev = segs[k - 1], next = segs[k + 1];
+      let left = 0;
+      while (prev?.same && left < prev.b.length && s.bi - left > 0 && wordOf[s.bi - left] === wordOf[s.bi - left - 1]) left++;
+      if (left) {
+        const moved = prev.b.slice(-left);
+        prev.a = prev.a.slice(0, -left); prev.b = prev.b.slice(0, -left);
+        s.a = moved + s.a; s.b = moved + s.b; s.ai -= left; s.bi -= left;
+      }
+      let right = 0;
+      const end = () => s.bi + s.b.length;
+      while (next?.same && right < next.b.length && end() + right < m && wordOf[end() + right] === wordOf[end() + right - 1]) right++;
+      if (right) {
+        const moved = next.b.slice(0, right);
+        next.a = next.a.slice(right); next.b = next.b.slice(right); next.ai += right; next.bi += right;
+        s.a += moved; s.b += moved;
+      }
+    }
+    return segs.filter((s) => s.a || s.b);
+  }
+  return segs;
+}
+
+// The numbered pieces where an answer and the reference differ, as found by
+// alignChars: [{ n, a, b, ai, bi }]. The grader explains these pieces; it
+// does not choose its own.
+export function diffPieces(answer, reference, words = null) {
+  if (hanChars(answer).join("") === hanChars(reference).join("")) return [];
+  return alignChars(answer, reference, words).filter((s) => !s.same).map((s, k) => ({ n: k + 1, a: s.a, b: s.b, ai: s.ai, bi: s.bi }));
+}
+
 // The kinds of difference between a correct answer and the reference.
 export const DIFFERENCE_TYPES = {
   word_order: "Word order",
@@ -60,7 +145,7 @@ export const GRADE_SCHEMA = obj({
   naturalness_note: str,
   naturalness_confidence: pick(["high", "low"]),
   reference_preference: pick(["reference", "either", "answer", "not_compared"]),
-  reference_differences: { type: "array", items: obj({ in_reference: str, in_answer: str, type: pick(Object.keys(DIFFERENCE_TYPES)), what: str }) },
+  reference_differences: { type: "array", items: obj({ pieces: { type: "array", items: { type: "integer" } }, type: pick(Object.keys(DIFFERENCE_TYPES)), what: str }) },
   reference_comparison: str,
   verdict: str,
   strengths: { type: "array", items: str },
@@ -106,7 +191,7 @@ Examples of naturalness judgements (the learner's answer is grammatical in every
 
 3. COMPARISON WITH THE REFERENCE. Only if the answer is correct or nearly so and is worded differently from the reference translation (more than punctuation). Decide the ratings in steps 1 and 2 first and do not revise them here: a different wording is not a mistake and not a naturalness problem.
 - "reference_preference": reference (a native speaker would more readily say the reference in everyday speech: it is more idiomatic, more colloquial or fits the English better); either (both are equally normal, they just differ); answer (the learner's wording is the more usual one, or the reference is stiff, bookish or adds something the English does not say); not_compared (the answer matches the reference, or has major errors or the wrong meaning).
-- "reference_differences": the differences that matter, at most four, the most instructive first. One item per difference: "in_reference" (the exact characters copied from the reference, or "" if the reference has nothing there), "in_answer" (the exact characters copied from the learner's answer, or "" if the answer has nothing there), "type" (word_order; particle such as 了, 的, 的话, 呢; word_choice; structure such as 是 … 的 or 把; emphasis; formality; omission for something one side leaves out, like a pronoun) and "what" (one short sentence saying what the reference's version does, for example "的话 marks the end of an 'if' clause in speech" or "是 … 的 makes the refusal firmer"). Keep each quoted piece short: the word or particle itself, not the whole clause. When a clause differs in more than one way, give one item per changed word (的话 on its own, not the whole 'if' clause). Do not invent a difference in meaning that is not there. Empty when not_compared.
+- "reference_differences": explain the numbered differing pieces listed in the request (they were found by lining the two sentences up; do not look for others). One item per device, at most four, the most instructive first: "pieces" (the numbers of the pieces that belong to this one device: usually one number; several when they work together, such as the 是 and the 的 of 是 … 的, or a word that is in one place in the answer and another in the reference), "type" (word_order; particle such as 了, 的, 的话, 呢; word_choice; structure such as 是 … 的 or 把; emphasis; formality; omission for something one side leaves out, like a pronoun) and "what" (one short sentence saying what the reference's version does, for example "的话 marks the end of an 'if' clause in speech" or "是 … 的 makes the refusal firmer"). Use each piece number at most once; leave out pieces that are only punctuation-like or not worth a remark. Do not invent a difference in meaning that is not there. Empty when not_compared.
 - "reference_comparison": one sentence saying which of the two a native speaker would more likely say and why, or that both are equally good. Be honest: do not call the reference better unless it is. "" when not_compared.
 
 4. SUMMARY.
@@ -117,7 +202,29 @@ Examples of naturalness judgements (the learner's answer is grammatical in every
 
 Write explanations in English. Be accurate and direct. Do not praise wrong answers, and do not invent problems in correct ones.`;
 
-export function gradeRequest({ english, reference, answer, grammar, dispute, useNotes = true }) {
+// ---------- a second opinion on which wording is more natural ----------
+// Asked of a stronger model, about two correct sentences shown as A and B in
+// a random order so that neither is favoured for being "the reference".
+export const VERDICT_SCHEMA = obj({ reason: str, choice: pick(["A", "B", "either"]), strength: pick(["clear", "slight"]) });
+export const VERDICT_SYSTEM = `You are a native Mandarin speaker with a good ear for everyday spoken Chinese. You are shown an English sentence and two correct Chinese translations, A and B. Decide which one a native speaker would more likely say when speaking naturally in an everyday situation that fits the English sentence.
+- Weigh how idiomatic and how frequent each wording is, whether its register fits the English, and whether it adds or drops anything the English does not say.
+- Ignore punctuation and differences that are pure style with no preference among speakers.
+- "choice": A or B when most native speakers would lean that way, even slightly; either only when you really could not pick.
+- "strength": clear when most native speakers would notice the difference; slight when it is a mild lean (also use slight with either).
+- "reason": one sentence in plain English naming the word or structure that decides it. Quote the Chinese itself; never write "A" or "B" in the reason, because the learner does not see those labels.`;
+export function verdictRequest({ english, reference, answer, flip }) {
+  const [a, b] = flip ? [reference, answer] : [answer, reference];
+  return `English: ${english}\nA: ${a}\nB: ${b}`;
+}
+// Maps the model's A / B back to "answer" / "reference".
+export function verdictOf(result, flip) {
+  const choice = result?.choice;
+  const preference = choice === "either" ? "either" : choice === "A" ? (flip ? "reference" : "answer") : choice === "B" ? (flip ? "answer" : "reference") : "";
+  return { preference, strength: result?.strength === "slight" ? "slight" : "clear", reason: String(result?.reason || "").trim() };
+}
+
+export function gradeRequest({ english, reference, answer, grammar, dispute, words = null, useNotes = true }) {
+  const pieces = diffPieces(answer, reference, words);
   // Rules are given only for patterns the learner's own answer uses, so a
   // correct answer worded differently from the reference is not held to them.
   const used = new Set(patternNotes(answer, "", 99).map((n) => n.pattern));
@@ -127,6 +234,7 @@ export function gradeRequest({ english, reference, answer, grammar, dispute, use
     `Reference translation (one valid answer): ${reference}`,
     grammar ? `Grammar pattern being practised: ${grammar}` : "",
     `Learner's answer: ${answer}`,
+    pieces.length ? `Differing pieces found by lining the answer up with the reference (used in step 3 only, after the ratings are decided; these are differences, not mistakes; "" means that side has nothing there):\n${pieces.map((x) => `${x.n}. answer "${x.a}" / reference "${x.b}"`).join("\n")}` : "",
     notes.length ? `Rules for patterns the answer uses (use them to check and explain real mistakes; do not report a mistake only because the answer is worded differently from the reference, and a rule's example is not the only correct form):\n${notes.map((n) => `- ${n.pattern} (${n.structure}): ${n.tip}`).join("\n")}` : "",
     dispute ? `The learner disagrees with an earlier grading of this answer, which said: "${dispute}". Grade it again from scratch and independently. Check especially whether the answer is in fact acceptable, and whether each problem you report is real.` : "",
   ].filter(Boolean).join("\n");
@@ -140,7 +248,9 @@ const ACCURACY_POINTS = { correct: 40, minor_errors: 18, major_errors: 8 };
 // The score is worked out here from the model's ratings, not chosen by the
 // model, so the same ratings always give the same number. Naturalness takes
 // off a few points at most and never turns a correct answer into a failed one.
-export function normaliseGrade(result) {
+export function normaliseGrade(result, pieces = []) {
+  const byNumber = new Map(pieces.map((x) => [x.n, x]));
+  const usedPieces = new Set();
   const meaning = MEANING_POINTS[result.meaning] != null ? result.meaning : "partly";
   const issues = (result.issues || []).filter((i) => i && (i.problem || i.fix)).slice(0, 3);
   let accuracy = ACCURACY_POINTS[result.accuracy] != null ? result.accuracy : "minor_errors";
@@ -172,8 +282,19 @@ export function normaliseGrade(result) {
     naturalnessSure: flagged ? sure : true,
     referencePreference: ["reference", "either", "answer"].includes(result.reference_preference) && String(result.reference_comparison || "").trim() ? result.reference_preference : "",
     referenceComparison: String(result.reference_comparison || "").trim(),
-    referenceDifferences: (result.reference_differences || []).filter((d) => d && d.what && (d.in_reference || d.in_answer))
-      .map((d) => ({ ref: String(d.in_reference || "").trim(), ans: String(d.in_answer || "").trim(), type: DIFFERENCE_TYPES[d.type] ? d.type : "word_choice", what: String(d.what).trim() })).slice(0, 4),
+    // Each difference keeps its pieces' text and where they sit, so a card can
+    // light them up and the drills can blank them out.
+    referenceDifferences: (result.reference_differences || []).map((d) => {
+      const own = [...new Set(d?.pieces || [])].map((n) => byNumber.get(n)).filter((x) => x && !usedPieces.has(x.n)).sort((x, y) => x.n - y.n);
+      if (!own.length || !d.what) return null;
+      own.forEach((x) => usedPieces.add(x.n));
+      return {
+        type: DIFFERENCE_TYPES[d.type] ? d.type : "word_choice",
+        what: String(d.what).trim(),
+        ref: own.filter((x) => x.b).map((x) => ({ t: x.b, i: x.bi })),
+        ans: own.filter((x) => x.a).map((x) => ({ t: x.a, i: x.ai })),
+      };
+    }).filter(Boolean).slice(0, 4),
     verdict: String(result.verdict || ""),
     corrected: String(result.corrected || ""),
     strengths: (result.strengths || []).map(String).filter(Boolean).slice(0, 2),

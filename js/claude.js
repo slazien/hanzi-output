@@ -5,7 +5,7 @@
 import Anthropic from "../vendor/anthropic-sdk.js";
 import { getApiKey, cleanApiKey } from "./store.js";
 import { askOpenAI, OPENAI_MODULE_VERSION } from "./openai.js";
-import { GRADE_SCHEMA, GRADE_SYSTEM, gradeRequest, normaliseGrade } from "./grading.js";
+import { GRADE_SCHEMA, GRADE_SYSTEM, gradeRequest, normaliseGrade, diffPieces, VERDICT_SCHEMA, VERDICT_SYSTEM, verdictRequest, verdictOf } from "./grading.js";
 
 export const MODULE_VERSION = OPENAI_MODULE_VERSION ?? 0;
 
@@ -190,15 +190,31 @@ export async function generateSentences({ model, count, known, knownWords, maxNe
 }
 
 // `dispute` is the earlier verdict when the learner asks for a second opinion.
-export async function gradeAnswer({ model, english, reference, answer, grammar, dispute }) {
+export async function gradeAnswer({ model, english, reference, answer, grammar, dispute, words = null }) {
   const result = await ask({
     model,
     system: GRADE_SYSTEM,
-    messages: [{ role: "user", content: gradeRequest({ english, reference, answer, grammar, dispute }) }],
+    messages: [{ role: "user", content: gradeRequest({ english, reference, answer, grammar, dispute, words }) }],
     effort: "medium",
     schema: GRADE_SCHEMA,
   });
-  return normaliseGrade(result);
+  return normaliseGrade(result, diffPieces(answer, reference, words));
+}
+
+// The model asked which of two correct wordings is more natural: the
+// strongest one of the provider in use, the grading model itself, or none.
+export function verdictModel(setting, gradingModel) {
+  if (setting === "off") return null;
+  if (setting === "same") return gradingModel;
+  const own = MODELS.filter((m) => m.provider === providerOf(gradingModel));
+  return own[own.length - 1]?.id || gradingModel;
+}
+
+// A blind second opinion: the two sentences are shown as A and B in a random order.
+export async function compareWording({ model, english, reference, answer }) {
+  const flip = Math.random() < 0.5;
+  const result = await ask({ model, system: VERDICT_SYSTEM, messages: [{ role: "user", content: verdictRequest({ english, reference, answer, flip }) }], effort: "medium", schema: VERDICT_SCHEMA });
+  return verdictOf(result, flip);
 }
 
 const FOLLOWUP_SYSTEM = `You are a Mandarin tutor answering a learner's follow-up questions about one translation exercise they just did. Answer in English, briefly and concretely, with short Chinese examples (simplified characters with pinyin) where they help. Plain text only: no markdown, headings or bullet symbols.`;
