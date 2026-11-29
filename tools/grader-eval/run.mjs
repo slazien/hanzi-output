@@ -12,7 +12,7 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { GRADE_SCHEMA, GRADE_SYSTEM, gradeRequest, normaliseGrade } from "../../js/grading.js";
+import { GRADE_SCHEMA, GRADE_SYSTEM, gradeRequest, normaliseGrade, diffPieces } from "../../js/grading.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const cases = JSON.parse(readFileSync(join(here, "cases.json"), "utf8"));
@@ -34,7 +34,7 @@ function grade(c, n) {
   const json = JSON.parse(out);
   if (json.error) throw new Error(json.error.message);
   const text = (json.output || []).filter((o) => o.type === "message").flatMap((o) => o.content || []).filter((p) => p.type === "output_text").map((p) => p.text).join("");
-  return { raw: JSON.parse(text), grade: normaliseGrade(JSON.parse(text)), usage: json.usage };
+  return { raw: JSON.parse(text), grade: normaliseGrade(JSON.parse(text), diffPieces(c.answer, c.reference)), usage: json.usage };
 }
 
 const rows = [];

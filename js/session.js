@@ -128,7 +128,7 @@ export async function buildSession(onProgress = () => {}, focus = null) {
   } else {
     onProgress("Choosing sentences…");
     await loadBank();
-    const weak = [...(state.weak || []).map((w) => w.text), ...livePhrasings().map((p) => p.text)];
+    const weak = (state.weak || []).map((w) => w.text);
     const decorate = (item) => ({ ...item, id: uid(), grammar: s.grammar, hsk: sentenceHsk(item.chinese, s.hskScheme), patterns: patternsOf(item.chinese) });
     if (focus) {
       const filter = focusFilter(focus);
@@ -156,8 +156,25 @@ export async function buildSession(onProgress = () => {}, focus = null) {
         const matching = re ? fitting({ ...base, theme: s.theme, grammarRe: re }) : [];
         again = pick(matching, { count: Math.min(freshNeeded, Math.max(1, Math.round(freshNeeded * 0.3))), avoid }).map(decorate);
       }
-      const taken = new Set([...avoid, ...again.map((i) => i.chinese)]);
-      fresh = interleave([...again, ...pick(rows, { count: freshNeeded - again.length, weak, avoid: taken, spreadThemes: !s.theme }).map(decorate)]);
+      // A wording the reference used and the learner did not comes back in one
+      // other sentence per session, for up to two such wordings.
+      const back = [];
+      for (const p of livePhrasings().slice(0, 2)) {
+        if (back.length + again.length >= freshNeeded) break;
+        // The piece's own characters do not count as new material, or a piece
+        // made of characters not yet learned could never come back.
+        const own = hanChars(p.text);
+        const pool = p.pattern || own.every((ch) => known.chars.has(ch)) ? rows
+          : fitting({ ...base, known: { ...known, chars: new Set([...known.chars, ...own]), wordSet: new Set([...known.wordSet, p.text]) }, theme: s.theme, grammarRe: grammarRe() });
+        const having = pool.filter((row) => phrasingIn(p, row) && !avoid.has(row.chinese) && !back.some((b) => b.chinese === row.chinese));
+        const one = pick(having, { count: 1, avoid })[0];
+        if (one) back.push({ ...decorate(one), back: p.text });
+      }
+      const taken = new Set([...avoid, ...again.map((i) => i.chinese), ...back.map((i) => i.chinese)]);
+      // With a very small pool the picker can repeat a sentence; keep the first
+      // of each, the "coming back" ones first so they keep their label.
+      const all = [...back, ...again, ...pick(rows, { count: freshNeeded - again.length - back.length, weak, avoid: taken, spreadThemes: !s.theme }).map(decorate)];
+      fresh = interleave(all.filter((item, k) => all.findIndex((other) => other.chinese === item.chinese) === k));
       if (fresh.length && fresh.length < freshNeeded) {
         notice = `Only ${fresh.length} ${fresh.length === 1 ? "sentence fits" : "sentences fit"} these settings, so this session is shorter. Allow more new characters or words, or pick another theme, to get more.`;
       }
@@ -420,24 +437,59 @@ const PHRASING_DAYS = 30;
 export function livePhrasings(now = Date.now()) {
   return (state.phrasings || []).filter((p) => now - p.at < PHRASING_DAYS * DAY);
 }
-export function addPhrasings(grade, reference, answer) {
+// A piece is tracked as whole words of the reference (so 的话 is the word, not
+// a 的 that happens to stand before 话). Pieces that work together across a
+// gap, like 是 … 的, are tracked through the grammar pattern they belong to.
+export function addPhrasings(grade, item, answer) {
   if (!grade.referencePreference || grade.referencePreference === "answer") return;
+  const reference = item.chinese;
+  const tokens = (item.words || []).map((w) => hanChars(w.text).join("")).filter(Boolean);
+  const wholeWords = (text) => {
+    for (let a = 0; a < tokens.length; a++) for (let b = a + 1; b <= tokens.length; b++) if (tokens.slice(a, b).join("") === text) return tokens.slice(a, b);
+    return null;
+  };
   const list = livePhrasings();
+  const add = (entry) => {
+    const found = list.find((p) => p.text === entry.text);
+    if (found) Object.assign(found, entry); else list.unshift(entry);
+  };
   for (const d of grade.referenceDifferences || []) {
-    const text = hanChars(d.ref).join("");
-    // Only a short piece that appears as such in the reference can be looked for later.
-    if (!text || text.length > 4 || d.type === "word_order" || !reference.includes(text) || answer.includes(text)) continue;
-    const found = list.find((p) => p.text === text);
-    if (found) Object.assign(found, { at: Date.now(), what: d.what });
-    else list.unshift({ text, what: d.what, at: Date.now() });
+    const parts = (Array.isArray(d.ref) ? d.ref.map((x) => x.t) : [d.ref]).map((t) => hanChars(t).join("")).filter(Boolean);
+    if (!parts.length || d.type === "word_order") continue;
+    // Single characters found in almost every sentence are not worth bringing back.
+    if (parts.length === 1 && /^[了的是我你他她它不很也都在有个吗]$/.test(parts[0])) continue;
+    const words = parts.length === 1 && parts[0].length <= 6 ? wholeWords(parts[0]) : null;
+    if (words) {
+      if (!answer.includes(parts[0])) add({ text: parts[0], tokens: words, what: d.what, at: Date.now() });
+      continue;
+    }
+    const pattern = GRAMMAR.filter((x) => x.level >= 2 && parts.every((t) => [...t].every((ch) => x.pattern.includes(ch))))
+      .find((x) => new RegExp(x.re).test(reference) && !new RegExp(x.re).test(answer));
+    if (pattern) add({ text: pattern.pattern, pattern: pattern.pattern, what: d.what, at: Date.now() });
   }
   state.phrasings = list.sort((a, b) => b.at - a.at).slice(0, 20);
   save();
 }
+const patternRe = (p) => new RegExp(GRAMMAR.find((x) => x.pattern === p.pattern)?.re || "$^");
+// Does a bank sentence (row) contain a tracked piece?
+export function phrasingIn(p, row) {
+  if (p.pattern) return patternRe(p).test(row.chinese);
+  if (!p.tokens) return row.chinese.includes(p.text);
+  const t = row.tokens;
+  for (let a = 0; a + p.tokens.length <= t.length; a++) if (p.tokens.every((w, k) => t[a + k] === w)) return true;
+  return false;
+}
+// Dropped once the learner uses the piece in an answer of their own.
 export function easePhrasings(answer) {
   const before = (state.phrasings || []).length;
-  state.phrasings = livePhrasings().filter((p) => !answer.includes(p.text));
+  state.phrasings = livePhrasings().filter((p) => !(p.pattern ? patternRe(p).test(answer) : answer.includes(p.text)));
   if (state.phrasings.length !== before) save();
+}
+
+// Replaces the grade stored with a history entry (after a second opinion).
+export function updateHistoryGrade(id, grade) {
+  const entry = state.history.find((h) => h.id === id);
+  if (entry) { Object.assign(entry, gradeFields(grade)); save(); }
 }
 
 // A weak point is cleared once a sentence containing it is recalled.
@@ -469,6 +521,9 @@ const gradeFields = (grade) => ({
   referencePreference: grade.referencePreference,
   referenceComparison: grade.referenceComparison,
   referenceDifferences: grade.referenceDifferences,
+  referenceStrength: grade.referenceStrength,
+  referenceJudge: grade.referenceJudge,
+  referenceOverride: grade.referenceOverride,
 });
 
 // After a second opinion: replace the grade on the newest history entry and

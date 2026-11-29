@@ -18,6 +18,7 @@ export const DEFAULTS = {
     hskCap: 2, // 1-6, or 0 for no cap
     sessionLength: 10,
     weeklyGoal: 0, // practice days aimed for each week; 0 = no goal
+    verdictModel: "strong", // who judges which of two correct wordings is more natural: strong | same | off
     spotFirst: true, // find the change yourself before the explanation
     grammar: "", // pattern text, "" = any
     theme: "", // one theme, or "" for a random mix

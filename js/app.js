@@ -1,16 +1,16 @@
 import { state, save, getApiKey, setApiKey, cleanApiKey, exportData, importData, resetAll } from "./store.js";
 import { parseHanly, buildKnown, isHan, hanChars, hskLevelOf, hskAllowed, isKnownWord, measure, measureWords } from "./known.js";
-import { MODELS, DEFAULT_MODEL, PROVIDERS, providerOf, gradeAnswer, followUp, testConnection, MODULE_VERSION } from "./claude.js";
-import { buildSession, dueReviews, scheduleReview, recordAttempt, setLastRating, addWeak, easeWeak, countFitting, hskLabel, PASS_SCORE, RATINGS, previewInterval, intervalText, suggestRating, logAttempt, reviewsLeftToday, recordDispute, addPhrasings, easePhrasings, livePhrasings } from "./session.js";
+import { MODELS, DEFAULT_MODEL, PROVIDERS, providerOf, gradeAnswer, followUp, testConnection, MODULE_VERSION, compareWording, verdictModel } from "./claude.js";
+import { buildSession, dueReviews, scheduleReview, recordAttempt, setLastRating, addWeak, easeWeak, countFitting, hskLabel, PASS_SCORE, RATINGS, previewInterval, intervalText, suggestRating, logAttempt, reviewsLeftToday, recordDispute, addPhrasings, easePhrasings, livePhrasings, updateHistoryGrade } from "./session.js";
 import { GRAMMAR } from "../data/grammar.js";
-import { MEANING_LABEL, ACCURACY_LABEL, NATURALNESS_LABEL, patternNotes, DIFFERENCE_TYPES } from "./grading.js";
+import { MEANING_LABEL, ACCURACY_LABEL, NATURALNESS_LABEL, patternNotes, DIFFERENCE_TYPES, alignChars } from "./grading.js";
 import { loadBank, bankReady, creditOf, fitting } from "./bank.js";
 import { accountsEnabled, emailSignIn, status as syncStatus, initSync, onSyncChange, signInWithGoogle, sendEmailCode, verifyEmailCode, signOut, syncNow, deleteSynced } from "./sync.js";
 import { weakAreas, recallRate, weeklyScores, breakdown, forecast, calendar, weekDays, sessionNotes, CATEGORY_LABELS as CATEGORIES } from "./insight.js";
 import { THEMES, ALL_THEMES } from "../data/themes.js";
 
 // Shown at the bottom of Settings, to tell which release a device is running.
-const APP_VERSION = 28;
+const APP_VERSION = 29;
 
 const main = document.getElementById("main");
 
@@ -381,6 +381,7 @@ function itemTags(item) {
   return h("div", { class: "tags" },
     item.tries ? h("span", { class: "tag review" }, "Again") : item.reviewId && h("span", { class: "tag review" }, item.variantOf ? "Review, new wording" : "Review"),
     item.focus && h("span", { class: "tag review" }, `Focus: ${item.focus}`),
+    item.back && h("span", { class: "tag review hanzi" }, `Coming back: ${item.back}`),
     item.theme && h("span", { class: "tag" }, item.theme),
     item.grammar && h("span", { class: "tag hanzi" }, item.grammar),
     item.hsk && h("span", { class: "tag" }, item.hsk),
@@ -456,7 +457,7 @@ async function submitAnswer() {
   P.error = "";
   render();
   try {
-    const grade = await gradeAnswer({ model: state.settings.model, english: item.english, reference: item.chinese, answer, grammar: item.grammar });
+    const grade = await gradeAnswer({ model: state.settings.model, english: item.english, reference: item.chinese, answer, grammar: item.grammar, words: item.words });
     finishItem(item, answer, grade);
   } catch (error) {
     P.phase = "answer";
@@ -494,7 +495,6 @@ function skipAnswer() {
 function finishItem(item, answer, grade) {
   recordAttempt(item, answer, grade);
   addWeak(grade.weak);
-  if (!grade.skipped) addPhrasings(grade, item.chinese, answer);
   // A hint means the sentence was not fully recalled, whatever the score.
   let suggested = suggestRating(grade);
   const order = RATINGS.map((r) => r.id);
@@ -502,7 +502,8 @@ function finishItem(item, answer, grade) {
   if (order.indexOf(suggested) > order.indexOf(cap)) suggested = cap;
   const result = { item, answer, grade, rating: null, hints: P.hintLevel };
   P.results.push(result);
-  P.current = { item, answer, grade, result, suggested, rated: false, thread: [], selected: -1, retry: null, spot: spotFor(answer, grade) };
+  P.current = { item, answer, grade, result, suggested, rated: false, thread: [], selected: -1, retry: null, spot: spotFor(answer, grade), historyId: state.history[0]?.id };
+  startVerdict(P.current);
   P.phase = "feedback";
   P.error = "";
   render();
@@ -651,56 +652,6 @@ function naturalBlock(g) {
 
 // ---------- comparing a correct answer with the reference ----------
 
-// Lines two sentences up, character by character. Returns the pieces in
-// order: { a, b, same, ai, bi }, where a is from the answer, b from the
-// reference (either may be empty) and ai / bi are where they start.
-function alignChars(answer, reference, words = null) {
-  const x = hanChars(answer), y = hanChars(reference);
-  const n = x.length, m = y.length;
-  // Which reference word each character belongs to, so that a match is not
-  // split across a word (要是 stays together) when two line-ups tie.
-  const wordOf = [];
-  (words || []).forEach((w, k) => hanChars(w.text).forEach(() => wordOf.push(k)));
-  const sameWord = (j) => wordOf.length === m && j > 0 && wordOf[j] === wordOf[j - 1];
-  // A run of matches scores a little extra, most inside one reference word,
-  // and matches far from the same relative position score a little less.
-  const run = (j) => (sameWord(j) ? 1 : wordOf.length === m ? 0 : 0.5);
-  const hit = (i, j) => 1 - 0.3 * Math.abs(i / n - j / m);
-  // M: best score ending with x[i-1] matched to y[j-1]; G: ending in a gap.
-  const NEG = -1e9;
-  const M = Array.from({ length: n + 1 }, () => new Float64Array(m + 1).fill(NEG));
-  const G = Array.from({ length: n + 1 }, () => new Float64Array(m + 1).fill(NEG));
-  G[0].fill(0);
-  for (let i = 0; i <= n; i++) G[i][0] = 0;
-  for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++) {
-    if (x[i - 1] === y[j - 1]) M[i][j] = hit(i, j) + Math.max(M[i - 1][j - 1] + run(j - 1), G[i - 1][j - 1]);
-    G[i][j] = Math.max(M[i - 1][j], G[i - 1][j], M[i][j - 1], G[i][j - 1]);
-  }
-  const ops = [];
-  let i = n, j = m, inM = M[n][m] >= G[n][m];
-  while (i > 0 || j > 0) {
-    if (inM) {
-      ops.push([true, x[i - 1], y[j - 1], i - 1, j - 1]);
-      inM = M[i - 1][j - 1] + run(j - 1) >= G[i - 1][j - 1] && M[i - 1][j - 1] > NEG / 2;
-      i--; j--;
-    } else if (i > 0 && (j === 0 || Math.max(M[i - 1][j], G[i - 1][j]) >= Math.max(M[i][j - 1], G[i][j - 1]))) {
-      ops.push([false, x[i - 1], "", i - 1, j]);
-      inM = M[i - 1][j] >= G[i - 1][j] && M[i - 1][j] > NEG / 2;
-      i--;
-    } else {
-      ops.push([false, "", y[j - 1], i, j - 1]);
-      inM = M[i][j - 1] >= G[i][j - 1] && M[i][j - 1] > NEG / 2;
-      j--;
-    }
-  }
-  const segs = [];
-  for (const [same, a, b, ai, bi] of ops.reverse()) {
-    const last = segs[segs.length - 1];
-    if (last && last.same === same) { last.a += a; last.b += b; } else segs.push({ same, a, b, ai, bi });
-  }
-  return segs;
-}
-
 // Where a quoted piece sits in a sentence's characters: [start, end) or null.
 function pieceRange(sentence, piece) {
   const needle = hanOnly(piece);
@@ -708,40 +659,99 @@ function pieceRange(sentence, piece) {
   return k < 0 ? null : [k, k + needle.length];
 }
 
-const REFERENCE_HEADING = { reference: "Why the reference sounds more natural", either: "How the reference differs", answer: "How the reference differs" };
+// Which of two correct wordings is more natural is asked separately, of a
+// stronger model, with the two sentences shown blind as A and B. Its answer
+// replaces the grader's own view; the feedback is shown meanwhile.
+function startVerdict(cur) {
+  const g = cur.grade;
+  const { item, answer } = cur;
+  const done = () => { if (!g.skipped) addPhrasings(g, item, answer); };
+  const model = verdictModel(state.settings.verdictModel, state.settings.model);
+  if (g.skipped || !g.referencePreference || !model || hanOnly(answer) === hanOnly(item.chinese)) return done();
+  cur.verdict = "pending";
+  compareWording({ model, english: item.english, reference: item.chinese, answer }).then((v) => {
+    if (!v.preference || cur.grade !== g || g.referenceOverride) return;
+    Object.assign(g, { referencePreference: v.preference, referenceStrength: v.strength, referenceComparison: v.reason || g.referenceComparison, referenceJudge: MODELS.find((m) => m.id === model)?.label || model });
+    updateHistoryGrade(cur.historyId, g);
+  }).catch(() => {}).finally(() => {
+    cur.verdict = "done";
+    if (cur.grade === g) done();
+    // Redraw without losing a follow-up question that is being typed.
+    if (P.current === cur && view === "practice" && P.phase === "feedback" && !cur.drill && !cur.retry && !(cur.spot && !cur.spot.done)) {
+      const typed = document.getElementById("followup");
+      const focused = document.activeElement === typed;
+      if (typed?.value) cur.pending = typed.value;
+      render();
+      if (focused) document.getElementById("followup")?.focus();
+    }
+  });
+}
+
+function referenceHeading(g) {
+  if (g.referencePreference === "reference") return g.referenceStrength === "slight" ? "The reference is slightly more usual" : "Why the reference sounds more natural";
+  return "How the reference differs";
+}
+
+// The pieces of a difference on one side, with where each starts. Entries
+// saved by an earlier version hold a single quoted string instead.
+function partsOf(side, sentence) {
+  if (Array.isArray(side)) return side.map((x) => [x.i, x.i + hanOnly(x.t).length, x.t]);
+  const r = side ? pieceRange(sentence, side) : null;
+  return r ? [[r[0], r[1], side]] : [];
+}
 
 // Your answer above the reference with matching parts lined up, then one
-// card per difference. Tapping a card lights up its piece in both lines.
+// card per difference. Tapping a card lights up its pieces in both lines.
 // `cur` is the sentence being practised (null in History, where the drills
 // are not offered).
 function compareBlock(g, answer, item, cur) {
   const reference = item.chinese;
   if (!g.referencePreference || hanOnly(answer) === hanOnly(reference)) return null;
   const segs = alignChars(answer, reference, item.words);
-  const diffs = g.referenceDifferences || [];
-  const overlaps = (r, start, len) => Boolean(r && len && start < r[1] && start + len > r[0]);
+  const diffs = (g.referenceDifferences || []).map((d) => ({ ...d, refParts: partsOf(d.ref, reference), ansParts: partsOf(d.ans, answer) }));
+  const overlaps = (parts, start, len) => Boolean(len) && parts.some((r) => start < r[1] && start + len > r[0]);
   const cols = segs.map((s) => h("span", { class: `al-col${s.same ? "" : " diff"}` },
     h("span", { class: "al-a" }, s.a || "·"), h("span", { class: "al-b" }, s.b || "·")));
   let selected = -1;
+  const side = (parts) => (parts.length ? parts.map((r) => r[2]).join(" … ") : "—");
   const cards = diffs.map((d, k) => h("button", { class: "diff-card", type: "button", "aria-pressed": "false", onclick: () => { selected = selected === k ? -1 : k; paint(); } },
     h("span", { class: "diff-type" }, DIFFERENCE_TYPES[d.type] || "Difference"),
-    h("span", { class: "diff-pair", lang: "zh-Hans" }, h("span", { class: "diff-a" }, d.ans || "—"), h("span", { class: "diff-arrow", "aria-hidden": "true" }, "→"), h("span", { class: "diff-b" }, d.ref || "—")),
+    // The same word in a different place reads better as "moved" than as 我 → 我.
+    side(d.ansParts) === side(d.refParts)
+      ? h("span", { class: "diff-pair", lang: "zh-Hans" }, h("span", { class: "diff-b" }, side(d.refParts)), h("span", { class: "diff-arrow", lang: "en" }, "is in a different place"))
+      : h("span", { class: "diff-pair", lang: "zh-Hans" }, h("span", { class: "diff-a" }, side(d.ansParts)), h("span", { class: "diff-arrow", "aria-hidden": "true" }, "→"), h("span", { class: "diff-b" }, side(d.refParts))),
     h("span", { class: "diff-what" }, d.what)));
   const paint = () => {
     const d = diffs[selected];
-    const rr = d && pieceRange(reference, d.ref), ar = d && pieceRange(answer, d.ans);
-    segs.forEach((s, k) => cols[k].classList.toggle("hl", overlaps(rr, s.bi, s.b.length) || overlaps(ar, s.ai, s.a.length)));
+    segs.forEach((s, k) => cols[k].classList.toggle("hl", Boolean(d) && (overlaps(d.refParts, s.bi, s.b.length) || overlaps(d.ansParts, s.ai, s.a.length))));
     cards.forEach((c, k) => c.setAttribute("aria-pressed", String(k === selected)));
   };
   const start = (kind) => { cur.drill = makeDrill(kind, g, answer, item); render(); window.scrollTo(0, 0); };
+  // "The reference sounds better to me": the learner's ear overrules the model's.
+  const prefer = () => {
+    const was = g.referencePreference;
+    Object.assign(g, { referencePreference: "reference", referenceStrength: "clear", referenceOverride: true });
+    updateHistoryGrade(cur.historyId, g);
+    addPhrasings(g, item, answer);
+    state.disputes = state.disputes || [];
+    state.disputes.unshift({ t: Date.now(), kind: "wording", english: item.english, reference, answer, was, judge: g.referenceJudge || "" });
+    state.disputes.length = Math.min(state.disputes.length, 100);
+    save();
+    render();
+  };
+  const pending = cur?.verdict === "pending";
   return h("div", { class: "compare" },
-    h("h3", {}, REFERENCE_HEADING[g.referencePreference]),
+    h("h3", {}, pending ? "How the reference differs" : referenceHeading(g)),
     h("div", { class: "al", lang: "zh-Hans", role: "img", "aria-label": `Your answer: ${answer}. Reference: ${reference}.` },
       h("span", { class: "al-col al-key" }, h("span", { class: "al-a" }, "You"), h("span", { class: "al-b" }, "Ref.")), cols),
     cards.length ? h("div", { class: "diff-cards" }, cards) : null,
-    g.referenceComparison && h("p", {}, g.referenceComparison),
-    g.referencePreference === "answer" && h("p", { class: "muted small" }, "Your wording is at least as natural here."),
-    g.referencePreference === "either" && h("p", { class: "muted small" }, "Both are equally natural."),
+    pending ? h("p", { class: "muted small", role: "status", id: "verdict-pending" }, "Checking which of the two sounds more natural…")
+      : [g.referenceComparison && h("p", { id: "verdict" }, g.referenceComparison),
+        g.referenceOverride ? h("p", { class: "muted small" }, "You marked the reference as the better wording.")
+          : [g.referencePreference === "answer" && h("p", { class: "muted small" }, "Your wording is the more usual one here."),
+            g.referencePreference === "either" && h("p", { class: "muted small" }, "Both are equally natural."),
+            g.referenceJudge && h("p", { class: "muted small" }, `Judged by ${g.referenceJudge}, shown the two sentences without being told which is yours.`)],
+        cur && g.referencePreference !== "reference" && h("p", {}, h("button", { class: "linkish muted small", type: "button", id: "prefer-ref", onclick: prefer }, "The reference sounds better to me"))],
     cur && h("div", { class: "row drill-row" },
       h("button", { class: "btn", type: "button", id: "drill-gap", onclick: () => start("gap") }, "Fill the gaps"),
       h("button", { class: "btn", type: "button", id: "drill-build", onclick: () => start("build") }, "Rebuild the reference"),
@@ -765,13 +775,12 @@ function makeDrill(kind, g, answer, item) {
     if (texts.length > 1 && order.every((v, k) => v === k)) order = [...order.slice(1), order[0]];
     return { kind, ref, texts, order, placed: [], done: false };
   }
-  // Blanks: the pieces the grader pointed at, or else whatever only the reference has.
-  // A change of word order has no missing piece to type, so it is left out.
-  let ranges = (g.referenceDifferences || []).filter((d) => d.type !== "word_order").map((d) => pieceRange(item.chinese, d.ref)).filter(Boolean);
+  // Blanks: the reference's side of each difference, or else whatever only the reference has.
+  let ranges = (g.referenceDifferences || []).flatMap((d) => partsOf(d.ref, item.chinese)).map((r) => [r[0], r[1]]);
   if (!ranges.length) ranges = alignChars(answer, item.chinese, item.words).filter((s) => !s.same && s.b).map((s) => [s.bi, s.bi + s.b.length]);
   ranges.sort((a, b) => a[0] - b[0]);
   const blanks = [];
-  for (const r of ranges) { if (blanks.length < 3 && (!blanks.length || r[0] >= blanks[blanks.length - 1][1]) && r[1] - r[0] < ref.length) blanks.push(r); }
+  for (const r of ranges) { if (blanks.length < 4 && r[1] > r[0] && (!blanks.length || r[0] >= blanks[blanks.length - 1][1]) && r[1] - r[0] < ref.length) blanks.push(r); }
   return { kind: "gap", ref, blanks, typed: blanks.map(() => ""), done: false };
 }
 
@@ -1033,12 +1042,13 @@ async function disputeGrade() {
   const before = cur.grade;
   const said = [`score ${before.score}`, before.verdict, ...before.issues.map((i) => `${i.quote || "(missing)"} -> ${i.fix}: ${i.problem}`), before.naturalVersion ? `more natural: ${before.naturalVersion}` : ""].filter(Boolean).join("; ");
   try {
-    const after = await gradeAnswer({ model: state.settings.model, english: cur.item.english, reference: cur.item.chinese, answer: cur.answer, grammar: cur.item.grammar, dispute: said });
+    const after = await gradeAnswer({ model: state.settings.model, english: cur.item.english, reference: cur.item.chinese, answer: cur.answer, grammar: cur.item.grammar, dispute: said, words: cur.item.words });
     recordDispute(cur.item, cur.answer, before, after);
     cur.grade = after;
     cur.result.grade = after;
     cur.suggested = suggestRating(after);
     cur.disputed = true;
+    startVerdict(cur);
     cur.regraded = after.score === before.score ? `Graded again: the result is the same (${after.score}).` : `Graded again: ${before.score} became ${after.score}.`;
   } catch (error) {
     cur.regraded = `Could not grade again: ${error.message}`;
@@ -1537,6 +1547,10 @@ function settingsView() {
       h("div", { class: "label" }, "Weekly goal (practice days)"),
       seg("weeklyGoal", [[0, "None"], [2, "2"], [3, "3"], [4, "4"], [5, "5"], [6, "6"], [7, "7"]]),
       h("div", { class: "hint" }, "The Practice screen shows how the week is going. Nothing is lost if a week falls short.")),
+    h("div", { class: "field" },
+      h("div", { class: "label" }, "Who judges which of two correct wordings is more natural"),
+      seg("verdictModel", [["strong", MODELS.find((m) => m.id === verdictModel("strong", s.model))?.label || "Strongest model"], ["same", "The grading model"], ["off", "Nobody"]]),
+      h("div", { class: "hint" }, "Asked separately when your answer is correct but worded differently from the reference. The two sentences are shown without saying which is yours. A stronger model costs a little more per answer.")),
     h("div", { class: "field" },
       h("div", { class: "label" }, "Find the change before the explanation"),
       seg("spotFirst", [[true, "On"], [false, "Off"]]),
