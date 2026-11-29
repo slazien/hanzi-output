@@ -10,7 +10,7 @@ import { weakAreas, recallRate, weeklyScores, breakdown, forecast, calendar, wee
 import { THEMES, ALL_THEMES } from "../data/themes.js";
 
 // Shown at the bottom of Settings, to tell which release a device is running.
-const APP_VERSION = 29;
+const APP_VERSION = 30;
 
 const main = document.getElementById("main");
 
@@ -758,6 +758,45 @@ function compareBlock(g, answer, item, cur) {
       h("span", { class: "muted small" }, "Two quick ways to make the reference's wording stick.")));
 }
 
+// A wrong answer, shown the same way: the answer above the corrected
+// sentence with the changed parts marked, and one card per mistake. Tapping a
+// card lights up what it is about.
+function fixBlock(g, answer, item, cur) {
+  const corrected = g.corrected;
+  const total = hanOnly(corrected).length;
+  const segs = alignChars(answer, corrected, hanOnly(corrected) === hanOnly(item.chinese) ? item.words : null);
+  const issues = (g.issues || []).map((i) => {
+    const a = i.quote ? pieceRange(answer, i.quote) : null;
+    let f = i.fix ? pieceRange(corrected, i.fix) : null;
+    if (f && f[1] - f[0] >= total) f = null; // a fix that is the whole sentence points at nothing in particular
+    return { ...i, ansParts: a ? [a] : [], fixParts: f ? [f] : [] };
+  });
+  const overlaps = (parts, start, len) => Boolean(len) && parts.some((r) => start < r[1] && start + len > r[0]);
+  const cols = segs.map((s) => h("span", { class: `al-col${s.same ? "" : " diff"}` },
+    h("span", { class: `al-a${s.same || !s.a ? "" : " gone"}` }, s.a || "·"), h("span", { class: "al-b" }, s.b || "·")));
+  let selected = -1;
+  const cards = issues.map((i, k) => h("button", { class: "diff-card", type: "button", "aria-pressed": "false", onclick: () => { selected = selected === k ? -1 : k; paint(); } },
+    h("span", { class: "diff-type" }, CATEGORIES[i.category] || "Mistake"),
+    (i.quote || i.fix) && h("span", { class: "diff-pair", lang: "zh-Hans" }, i.quote ? h("span", { class: "diff-a gone" }, i.quote) : h("span", { class: "diff-arrow", lang: "en" }, "add"),
+      i.quote && i.fix ? h("span", { class: "diff-arrow", "aria-hidden": "true" }, "→") : null,
+      i.fix ? h("span", { class: "diff-b" }, i.fix) : h("span", { class: "diff-arrow", lang: "en" }, "remove")),
+    h("span", { class: "diff-what" }, i.problem)));
+  const paint = () => {
+    const i = issues[selected];
+    segs.forEach((s, k) => cols[k].classList.toggle("hl", Boolean(i) && (overlaps(i.fixParts, s.bi, s.b.length) || overlaps(i.ansParts, s.ai, s.a.length))));
+    cards.forEach((c, k) => c.setAttribute("aria-pressed", String(k === selected)));
+  };
+  return h("div", { class: "compare fix" },
+    h("h3", {}, "What to fix"),
+    h("div", { class: "al", lang: "zh-Hans", role: "img", "aria-label": `Your answer: ${answer}. Corrected: ${corrected}.` },
+      h("span", { class: "al-col al-key" }, h("span", { class: "al-a" }, "You"), h("span", { class: "al-b" }, "Fix")), cols),
+    cards.length ? h("div", { class: "diff-cards" }, cards) : null,
+    // Nothing to type when the fix only removed something.
+    cur && segs.some((s) => !s.same && s.b) && h("div", { class: "row drill-row" },
+      h("button", { class: "btn", type: "button", id: "drill-fix", onclick: () => { cur.drill = makeDrill("gap", g, answer, item, corrected); render(); window.scrollTo(0, 0); } }, "Fill the gaps"),
+      h("span", { class: "muted small" }, "Type the corrected pieces yourself.")));
+}
+
 // ---------- drills on the reference's wording ----------
 
 const shuffled = (list) => {
@@ -766,29 +805,33 @@ const shuffled = (list) => {
   return a;
 };
 
-function makeDrill(kind, g, answer, item) {
-  const ref = hanOnly(item.chinese);
+// `target` is the sentence being drilled: the reference by default, or the
+// corrected sentence after a mistake.
+function makeDrill(kind, g, answer, item, target = "") {
+  const sentence = target || item.chinese;
+  const words = hanOnly(sentence) === hanOnly(item.chinese) ? item.words : null;
+  const ref = hanOnly(sentence);
   if (kind === "build") {
-    const tiles = (item.words || []).map((w) => hanOnly(w.text)).filter(Boolean);
+    const tiles = (words || []).map((w) => hanOnly(w.text)).filter(Boolean);
     const texts = tiles.length > 1 && tiles.join("") === ref ? tiles : [...ref];
     let order = shuffled(texts.map((_, k) => k));
     if (texts.length > 1 && order.every((v, k) => v === k)) order = [...order.slice(1), order[0]];
-    return { kind, ref, texts, order, placed: [], done: false };
+    return { kind, ref, texts, order, placed: [], done: false, sentence, target };
   }
-  // Blanks: the reference's side of each difference, or else whatever only the reference has.
-  let ranges = (g.referenceDifferences || []).flatMap((d) => partsOf(d.ref, item.chinese)).map((r) => [r[0], r[1]]);
-  if (!ranges.length) ranges = alignChars(answer, item.chinese, item.words).filter((s) => !s.same && s.b).map((s) => [s.bi, s.bi + s.b.length]);
+  // Blanks: the reference's side of each difference, or else whatever only the target sentence has.
+  let ranges = target ? [] : (g.referenceDifferences || []).flatMap((d) => partsOf(d.ref, item.chinese)).map((r) => [r[0], r[1]]);
+  if (!ranges.length) ranges = alignChars(answer, sentence, words).filter((s) => !s.same && s.b).map((s) => [s.bi, s.bi + s.b.length]);
   ranges.sort((a, b) => a[0] - b[0]);
   const blanks = [];
   for (const r of ranges) { if (blanks.length < 4 && r[1] > r[0] && (!blanks.length || r[0] >= blanks[blanks.length - 1][1]) && r[1] - r[0] < ref.length) blanks.push(r); }
-  return { kind: "gap", ref, blanks, typed: blanks.map(() => ""), done: false };
+  return { kind: "gap", ref, blanks, typed: blanks.map(() => ""), done: false, sentence, target };
 }
 
 function drillView(cur) {
   const d = cur.drill;
   const back = () => { cur.drill = null; render(); window.scrollTo(0, 0); };
   const head = [progressBar(), h("h2", {}, d.kind === "gap" ? "Fill the gaps" : "Rebuild the reference"), h("p", { class: "prompt" }, cur.item.english)];
-  const answerLine = d.done ? h("p", { class: "line-zh sm", lang: "zh-Hans" }, cur.item.chinese) : null;
+  const answerLine = d.done ? h("p", { class: "line-zh sm", lang: "zh-Hans" }, d.sentence) : null;
 
   if (d.kind === "gap") {
     if (!d.blanks.length) return h("section", { class: "card" }, head, h("p", { class: "muted" }, "There is no single piece to blank out in this sentence."), h("button", { class: "btn", type: "button", onclick: back }, "Back to feedback"));
@@ -808,12 +851,12 @@ function drillView(cur) {
     parts.push(d.ref.slice(at));
     const got = d.blanks.filter(([from, to], k) => hanOnly(d.typed[k]) === d.ref.slice(from, to)).length;
     return h("section", { class: "card" }, head,
-      h("p", { class: "muted small" }, "Type the missing pieces of the reference."),
+      h("p", { class: "muted small" }, d.target ? "Type the pieces that were corrected." : "Type the missing pieces of the reference."),
       h("p", { class: "line-zh sm gap-line", lang: "zh-Hans" }, parts),
       d.done && h("p", { role: "status" }, got === d.blanks.length ? "All correct." : `${got} of ${d.blanks.length} correct. The missing pieces are shown above.`),
       h("div", { class: "row" },
         h("button", { class: "btn", type: "button", onclick: back }, "Back to feedback"),
-        d.done ? h("button", { class: "btn", type: "button", onclick: () => { cur.drill = makeDrill("gap", cur.grade, cur.answer, cur.item); render(); } }, "Again")
+        d.done ? h("button", { class: "btn", type: "button", onclick: () => { cur.drill = makeDrill("gap", cur.grade, cur.answer, cur.item, d.target); render(); } }, "Again")
           : h("button", { class: "btn primary grow", type: "button", id: "drill-check", onclick: check }, "Check")));
   }
 
@@ -832,7 +875,7 @@ function drillView(cur) {
     h("div", { class: "tiles line", "aria-label": "Your sentence" }, d.placed.length ? d.placed.map((k) => tile(k, "line")) : h("span", { class: "muted" }, "…")),
     h("div", { class: "tiles pool", "aria-label": "Pieces" }, d.order.filter((k) => !d.placed.includes(k)).map((k) => tile(k, "pool"))),
     full && h("p", { role: "status" }, right ? "Correct." : "Not the reference's order yet. Take pieces back and try again, or see it below."),
-    full && !right ? h("details", { class: "more" }, h("summary", {}, "Show the reference"), h("p", { class: "line-zh sm", lang: "zh-Hans" }, cur.item.chinese)) : null,
+    full && !right ? h("details", { class: "more" }, h("summary", {}, "Show the reference"), h("p", { class: "line-zh sm", lang: "zh-Hans" }, d.sentence)) : null,
     right ? answerLine : null,
     h("div", { class: "row" },
       h("button", { class: "btn", type: "button", onclick: back }, "Back to feedback"),
@@ -984,10 +1027,9 @@ function feedbackView() {
     cur.spot && !cur.spot.skipped && h("p", { class: "muted small", role: "status" },
       `You found ${cur.spot.hit} of the ${cur.spot.targets} changed ${cur.spot.targets === 1 ? "character" : "characters"}`, cur.spot.extra ? `, and tapped ${cur.spot.extra} that did not change.` : "."),
 
-    grade.issues.length ? [h("h3", {}, "What to fix"), issueList(grade.issues)] : null,
+    changed ? fixBlock(grade, answer, item, cur) : grade.issues.length ? [h("h3", {}, "What to fix"), issueList(grade.issues)] : null,
 
-    !grade.skipped && [h("h3", {}, "Your answer"), h("p", { class: "line-zh sm", lang: "zh-Hans" }, changed ? diffLine(mine, "del") : answer)],
-    changed && [h("h3", {}, "Corrected"), h("p", { class: "line-zh sm", lang: "zh-Hans" }, diffLine(fixed, "chg"))],
+    !grade.skipped && !changed && [h("h3", {}, "Your answer"), h("p", { class: "line-zh sm", lang: "zh-Hans" }, answer)],
 
     !grade.skipped && naturalBlock(grade),
 
@@ -1159,8 +1201,7 @@ function attemptRow(a) {
         h("div", { class: "when" }, [a.at && new Date(a.at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }), a.review && "review", a.rating && `rated ${RATINGS.find((r) => r.id === a.rating)?.label || a.rating}`, a.theme].filter(Boolean).join(" · ")))),
     h("div", { class: "body" },
       a.answer && ratingChips(a),
-      a.issues?.length ? [h("h3", {}, "What to fix"), issueList(a.issues)] : null,
-      changed && [h("h3", {}, "Corrected"), h("p", { class: "line-zh sm", lang: "zh-Hans" }, diffLine(diffChars(a.answer, a.corrected)[1], "chg"))],
+      changed ? fixBlock(a, a.answer, a, null) : a.issues?.length ? [h("h3", {}, "What to fix"), issueList(a.issues)] : null,
       a.answer && naturalBlock(a),
       h("h3", {}, "Reference answer", a.hsk ? h("span", { class: "tag inline" }, a.hsk) : null),
       referenceBlock(a, { selected: -1 }),
